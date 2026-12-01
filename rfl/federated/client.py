@@ -10,9 +10,11 @@ Some state never leaves the client:
   uploaded state dict, so each client keeps its own head.
 * With `config.fl_bn_per_subject`, the running statistics of the normalisation layers
   are kept per subject of the client (domain-specific batch norm, Kobler et al.,
-  NeurIPS 2022). Every batch then holds the trials of one subject, the layers normalise
-  it with its own statistics and update the running statistics of that subject, and
-  evaluation uses them. The trainable parameters (SPD bias, head) stay per client.
+  NeurIPS 2022). As there, a training step takes one sub-batch of about B / s trials
+  from each of the s subjects of the client, normalises each sub-batch with the
+  statistics of its subject (and updates them), and makes one optimiser step on the
+  loss of the whole batch. Evaluation uses the statistics of the subject of each trial.
+  The trainable parameters (SPD bias, head) stay per client.
 
 The key sets are computed once, in `set_model`, which also freezes the parameters that
 do not train during the rounds: the trunk with `config.freeze_trunk`, and a personal
@@ -24,8 +26,9 @@ m_i mod B records, with `config.optimizer` (Adam or SGD). With --stiefel project
 SPDNet step is followed by the polar projection of the BiMap weights
 (`SPDNet.project_stiefel`). With --stiefel trivialization the weights stay orthonormal
 by construction.
-Every pass over a split goes through `batches`, which loads the statistics of the
-subject of each batch in this mode, and iterates the DataLoader otherwise.
+Training goes through `train_steps` and evaluation through `batches`. Both load the
+statistics of the subject of each (sub-)batch in this mode, and iterate the
+DataLoaders otherwise.
 rfl/federated/privacy/dp_client.py subclasses this class and overrides `train_local` only.
 """
 
@@ -301,35 +304,67 @@ class FLClient:
         """Store the running statistics of the model as those of subject `sub`."""
         self._subject_buffers[sub] = self._buffers()
 
-    def batches(self, split: str, train: bool = False):
-        """(inputs, labels) of `split` ('train', 'val' or 'test').
-
-        Without per-subject statistics, the DataLoader of the split (shuffled for
-        training). With them, the batches of each subject, its statistics loaded
-        before each batch. In training (`train`) each subject is batched apart and the
-        batches of all subjects come in a random order, and the statistics a batch
-        updates are stored back as those of its subject.
-        """
+    def batches(self, split: str):
+        """(inputs, labels) of `split` ('train', 'val' or 'test'): the DataLoader of the
+        split, or with per-subject statistics the batches of each subject in a fixed
+        order, its statistics loaded first."""
         loaders = {'train': self.train_loader, 'val': self.val_loader,
                    'test': self.test_loader}
         if split not in loaders:
             raise ValueError(f"Unknown split {split!r} (expected train/val/test)")
-        if not self.per_subject:
+        if not self.per_subject:                 # (the training loader shuffles)
             yield from loaders[split]
             return
         bs = int(self.config.batch_size)
-        if not train:
-            for sub, data in self._subject_data.items():
-                self.use_subject(sub)
-                yield from make_loader(data[split], bs, shuffle=False)
-            return
-        queue = [(sub, b) for sub, data in self._subject_data.items()
-                 for b in make_loader(data[split], bs, shuffle=True,
-                                      avoid_single_batch=True)]
-        for i in torch.randperm(len(queue)).tolist():
-            sub, batch = queue[i]
+        for sub, data in self._subject_data.items():
             self.use_subject(sub)
-            yield batch
+            yield from make_loader(data[split], bs, shuffle=False)
+
+    def train_steps(self):
+        """The steps of one training epoch, each a list of (subject, inputs, labels).
+
+        Without per-subject statistics, one part per step: a batch of the shuffled
+        training DataLoader (subject None). With them, one sub-batch per subject of the
+        client (module docstring): each subject's trials are shuffled and cut into runs
+        of b = max(2, round(B / s)) trials, a last run of one trial joining the one
+        before, and step t takes the t-th run of every subject that has one. Each trial
+        is seen once per epoch. A subject with fewer than two training trials is left
+        out (a batch norm needs two matrices).
+        """
+        if not self.per_subject:
+            for x, y in self.train_loader:
+                yield [(None, x, y)]
+            return
+        from torch.utils.data import default_collate
+        subs = [s for s, d in self._subject_data.items() if len(d['train']) >= 2]
+        b = max(2, round(int(self.config.batch_size) / max(1, len(subs))))
+        runs = {}
+        for s in subs:
+            order = torch.randperm(len(self._subject_data[s]['train'])).tolist()
+            cut = [order[i:i + b] for i in range(0, len(order), b)]
+            if len(cut) > 1 and len(cut[-1]) < 2:
+                cut[-2] += cut.pop()
+            runs[s] = cut
+        for t in range(max((len(r) for r in runs.values()), default=0)):
+            step = []
+            for s in subs:
+                if t < len(runs[s]):
+                    ds = self._subject_data[s]['train']
+                    x, y = default_collate([ds[i] for i in runs[s][t]])
+                    step.append((s, x, y))
+            yield step
+
+    def recalibrate_subjects(self, device) -> None:
+        """Exact running statistics of each subject on its own training trials
+        (rfl/models/bn_recalibration.py)."""
+        from torch.utils.data import DataLoader
+
+        from rfl.models.bn_recalibration import recalibrate
+        for sub, data in self._subject_data.items():
+            if len(data['train']) == 0:
+                continue
+            self.use_subject(sub)
+            recalibrate(self.local_model, DataLoader(data['train'], batch_size=256), device)
             self.keep_subject(sub)
 
     def norm_states(self) -> List[Tuple[Dict[str, torch.Tensor], float]]:
@@ -339,6 +374,8 @@ class FLClient:
             return [(self.local_model.state_dict(), 1.0)]
         out = []
         for sub, data in self._subject_data.items():
+            if len(data['train']) == 0:            # statistics never estimated
+                continue
             self.use_subject(sub)
             out.append(({k: v.clone() for k, v in self.local_model.state_dict().items()},
                         len(data['train']) / max(1, self.n_samples)))
@@ -430,36 +467,44 @@ class FLClient:
         total_samples = 0
 
         for epoch in range(n_epochs):
-            batches = self.batches('train', train=trainable)
+            steps = (self.train_steps() if trainable else
+                     ([(None, x, y)] for x, y in self.batches('train')))
             if verbose:
-                batches = tqdm(batches, leave=False, disable=None,   # off in job logs
-                               desc=f"Client {self.client_id} epoch {epoch + 1}/{n_epochs}")
+                steps = tqdm(steps, leave=False, disable=None,       # off in job logs
+                             desc=f"Client {self.client_id} epoch {epoch + 1}/{n_epochs}")
 
-            for inputs, labels in batches:
-                inputs = inputs.to(self.device, non_blocking=True)
-                labels = labels.to(self.device, non_blocking=True)
-
+            for parts in steps:
                 optimizer.zero_grad(set_to_none=True)
-                if trainable:
-                    outputs = model(inputs)
-                    loss = criterion(outputs, labels)
-                    loss.backward()
-                    optimizer.step()
-                else:
-                    # Forward only, so that training metrics are still reported.
-                    with torch.no_grad():
+                n_step = sum(int(y.size(0)) for _, _, y in parts)
+                for sub, inputs, labels in parts:
+                    if sub is not None:
+                        self.use_subject(sub)
+                    inputs = inputs.to(self.device, non_blocking=True)
+                    labels = labels.to(self.device, non_blocking=True)
+                    if trainable:
                         outputs = model(inputs)
                         loss = criterion(outputs, labels)
+                        # The gradient of the mean loss of the whole step.
+                        (loss if len(parts) == 1
+                         else loss * (labels.size(0) / n_step)).backward()
+                    else:
+                        # Forward only, so that training metrics are still reported.
+                        with torch.no_grad():
+                            outputs = model(inputs)
+                            loss = criterion(outputs, labels)
+                    if sub is not None:
+                        self.keep_subject(sub)
+                    bs = labels.size(0)
+                    total_correct += int(outputs.argmax(1).eq(labels).sum())
+                    total_samples += bs
+                    total_loss += float(loss.detach()) * bs
+                if trainable:
+                    optimizer.step()
 
                 if apply_constraints and hasattr(model, 'apply_constraints'):
                     model.apply_constraints()
                 if hasattr(model, 'project_stiefel'):
                     model.project_stiefel()
-
-                bs = labels.size(0)
-                total_correct += int(outputs.argmax(1).eq(labels).sum())
-                total_samples += bs
-                total_loss += float(loss.detach()) * bs
 
         metrics = {
             'train_loss': total_loss / total_samples if total_samples else 0.0,

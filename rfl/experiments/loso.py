@@ -407,7 +407,7 @@ def target_groups(subjects: Sequence[int], config) -> List[List[int]]:
     with k = 5 is one new client of 6, not two of 3."""
     from rfl.federated.fl_config import balanced_groups
     k = int(getattr(config, "target_group_size", 1))
-    return balanced_groups(list(subjects), max(1, round(len(subjects) / k)))
+    return balanced_groups(list(subjects), max(1, int(len(subjects) / k + 0.5)))
 
 
 def _record(t: Target, n: int, stats: str, head: str, logits: np.ndarray,
@@ -570,10 +570,10 @@ SOURCE_KINDS = ("central", "fed_shared", "fed_fedper")
 FEDERATED_KINDS = ("fed_shared", "fed_fedper")
 
 
-def fold_args(dataset: str, fold: int, floors: bool) -> Tuple[str, ...]:
+def fold_args(dataset: str, fold: int, floors: bool, study: str = "loso") -> Tuple[str, ...]:
     """The arguments of every run of a fold: its targets, and its own ReEig floors."""
     out = ("--target-subjects", *map(str, folds(dataset)[fold]))
-    return out + (("--floors-file", floors_path(dataset, fold)) if floors else ())
+    return out + (("--floors-file", floors_path(dataset, fold, study)) if floors else ())
 
 
 def fold_variants(fold: int, bn: Sequence[str], ns: Sequence[int], n_classes: int):
@@ -622,25 +622,26 @@ def extend_rules(base: Dict[str, Dict], n_classes: int) -> Callable[[str], Dict]
 # --------------------------------------------------------------------------- #
 #  ReEig floors per fold
 # --------------------------------------------------------------------------- #
-def floors_dir(dataset: str, fold: int) -> str:
-    """Folder of the floors file of one fold."""
+def floors_dir(dataset: str, fold: int, study: str = "loso") -> str:
+    """Folder of the floors file of one fold. Each study ('loso', 'xsubj') has its own,
+    so that two studies never write the same file."""
     from rfl.experiments.grid import results_root
-    return str(results_root() / "reeig_floors" / "loso" / f"{dataset}_f{fold}")
+    return str(results_root() / "reeig_floors" / study / f"{dataset}_f{fold}")
 
 
-def floors_path(dataset: str, fold: int) -> str:
+def floors_path(dataset: str, fold: int, study: str = "loso") -> str:
     from rfl.experiments.analyze_covariances import floors_file
-    return floors_file(dataset, floors_dir(dataset, fold))
+    return floors_file(dataset, floors_dir(dataset, fold, study))
 
 
 def floors_ready(dataset: str, architectures: Sequence[str],
-                 tags: Sequence[str] = ()) -> bool:
+                 tags: Sequence[str] = (), study: str = "loso") -> bool:
     """Every fold has a floors file covering `architectures` (with the floors of each
     of `tags`, for example 'inbn'), computed without the targets of the fold as they
     are now."""
     import json
     for k, targets in enumerate(folds(dataset)):
-        path = Path(floors_path(dataset, k))
+        path = Path(floors_path(dataset, k, study))
         if not path.exists():
             return False
         data = json.loads(path.read_text())
@@ -652,15 +653,18 @@ def floors_ready(dataset: str, architectures: Sequence[str],
     return True
 
 
-def write_fold_floors(dataset: str, architectures: Sequence[str]) -> None:
+def write_fold_floors(dataset: str, architectures: Sequence[str], study: str = "loso",
+                      client_sizes: Sequence[int] = ()) -> None:
     """The floors file of each fold, without its targets (analyze_covariances)."""
     from rfl.experiments import analyze_covariances as AC
     for k, targets in enumerate(folds(dataset)):
         print(f"fold {k}: targets {targets}")
+        d = floors_dir(dataset, k, study)
         AC.main(["--datasets", dataset, "--max-subjects", "0",
                  "--exclude-subjects", *map(str, targets),
-                 "--architectures", *architectures, "--floors-dir", floors_dir(dataset, k),
-                 "--output-dir", os.path.join(floors_dir(dataset, k), "analysis")])
+                 "--architectures", *architectures, "--floors-dir", d,
+                 *(["--client-sizes", *map(str, client_sizes)] if client_sizes else []),
+                 "--output-dir", os.path.join(d, "analysis")])
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
@@ -671,12 +675,16 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     fl = sub.add_parser("floors", help="write the floors file of every fold")
     fl.add_argument("--dataset", required=True)
     fl.add_argument("--architectures", nargs="+", required=True)
+    fl.add_argument("--study", default="loso", choices=["loso", "xsubj"],
+                    help="Folder of the floors (one per study).")
+    fl.add_argument("--client-sizes", type=int, nargs="+", default=[],
+                    help="Input-batch-norm floors of clients of these sizes.")
     a = p.parse_args(argv)
     if a.cmd == "folds":
         for k, t in enumerate(folds(a.dataset)):
             print(f"f{k}: {' '.join(map(str, t))}")
     else:
-        write_fold_floors(a.dataset, a.architectures)
+        write_fold_floors(a.dataset, a.architectures, a.study, a.client_sizes)
 
 
 if __name__ == "__main__":

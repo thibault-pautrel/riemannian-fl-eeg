@@ -83,9 +83,6 @@ def _sequential(loader) -> DataLoader:
     return DataLoader(loader.dataset, batch_size=256, shuffle=False)
 
 
-def _sequential_of(dataset) -> DataLoader:
-    return DataLoader(dataset, batch_size=256, shuffle=False)
-
 
 @torch.no_grad()
 def layer_statistics(model: nn.Module, module: nn.Module, loader, device
@@ -156,10 +153,7 @@ def recalibrate_clients(clients: Sequence, shared: bool, weights: Sequence[float
         return
     if getattr(clients[0], "per_subject", False):        # FedBN only (FLConfig)
         for c in clients:
-            for sub, data in c._subject_data.items():
-                c.use_subject(sub)
-                recalibrate(c.local_model, _sequential_of(data["train"]), device)
-                c.keep_subject(sub)
+            c.recalibrate_subjects(device)
         return
     order = [n for n, _ in batchnorm_layers(clients[0].local_model, clients[0].train_loader)]
     for name in order:                     # call order: layer k after the layers before it

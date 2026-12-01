@@ -510,8 +510,10 @@ def _save_client_states(clients: List[Any], path: str, reported: Dict[int, Dict]
     `local_states` (local keys: personal head, local normalisation layers) and `heads`
     (the classifier head) are those of the reported model, before any re-fit: the
     global state of the reported round (global_model_final.pt: `best_state_dict` with
-    report 'selected', `model_state_dict` with 'last'), then `local_states[cid]`,
-    rebuilds the model behind `final_metrics`. `refit_heads` holds the re-fitted heads,
+    report 'selected', `model_state_dict` with 'last'), then `local_states[cid]` loaded
+    with FLClient.load_local_state (which also restores the statistics of each subject,
+    keys '@subject/<s>/<key>'), rebuilds the model behind `final_metrics`.
+    `refit_heads` holds the re-fitted heads,
     behind `personalized_metrics`: load them on top. `full_states` holds whole models
     in local-only runs.
     """

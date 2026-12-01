@@ -155,7 +155,11 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
                     else cfg.get("fl_client_partition", "subject")),
         "participation": _num(cfg.get("fl_client_fraction", 1.0)),
         "eps": _num(cfg.get("dp_target_eps")) if private else math.nan,
-        "accounting": cfg.get("dp_accounting") if private else None,
+        # Client-level runs get their own accounting label, so that they never share a
+        # cell with record-level runs at the same eps.
+        "accounting": ((("client-secagg" if cfg.get("dp_secure_aggregation") else "client")
+                        if cfg.get("dp_level") == "client" else cfg.get("dp_accounting"))
+                       if private else None),
         "horizon": cfg.get("fl_rounds"),
         "test_acc": _num(final.get("global_test_acc")),
         "test_f1": _num(final.get("global_test_f1")),

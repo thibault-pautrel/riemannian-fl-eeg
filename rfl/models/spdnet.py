@@ -71,10 +71,14 @@ refuses them, since their running mean is updated on the private batch.
 
 Input batch norm (`input_batch_norm`, with `use_batch_norm`). One more layer of the same
 kind, `batch_norm_in`, on the d x d input after the trace normalisation and before the
-first BiMap: [BN -> BiMap -> ReEig -> BN] -> ... It centres each batch of covariances on
-its mean, as the re-centring of transfer learning (Zanini et al., 2018) does per subject,
-and so does it per client under FedBN. The floor of block 1 then sees whitened
-matrices, not trace-normalised ones: analyze_covariances calibrates it apart ("inbn").
+first BiMap: [BN -> BiMap -> ReEig -> BN] -> ... Its bias stays at the identity (it
+does not train), so the layer only re-centres: each training batch on its mean (in the
+geometry of --bn-mean-type), and at evaluation on the running mean. Under FedBN the
+running mean is that of the client, or of the subject with per-subject statistics,
+close to the re-centring of Zanini et al. (2018) and to the domain-specific batch norm
+of Kobler et al. (2022). The floor of block 1 then sees whitened matrices:
+analyze_covariances calibrates it apart, for the domain the layer normalises
+("inbn": a subject, "inbn_k<K>": a client of K subjects, "inbn_all": all the data).
 
 Convention (as in rfl/geometry/stiefel.py and yetanotherspdnet): a BiMap weight is tall,
 of shape (n_in, n_out) with n_out <= n_in and W^T W = I. The model has no dropout and
@@ -351,6 +355,9 @@ if SPDNET_AVAILABLE:
             self.input_batch_norm = bool(input_batch_norm)
             self.batch_norm_in = (self._make_batch_norm(input_dim)
                                   if self.input_batch_norm else None)
+            if self.batch_norm_in is not None:      # a re-centring: bias fixed at I
+                for p in self.batch_norm_in.parameters():
+                    p.requires_grad_(False)
 
             self.logeig = LogEig()
             self.vech = Vech()

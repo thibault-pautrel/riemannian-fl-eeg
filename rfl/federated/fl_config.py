@@ -273,6 +273,9 @@ class FLConfig(ExperimentConfig):
                 ("subject clients (--client-partition subject)",
                  self.fl_client_partition != 'subject'),
                 ("a real dataset", bool(self.data_path)),
+                ("several subjects per client", self.fl_subjects_per_client < 2),
+                ("federated training (the local-only selection keeps one state per "
+                 "client)", self.fl_local_only),
                 ("no head re-fit", bool(self.fl_head_refit_epochs.strip())),
                 ("no record-level DP", self.dp_enabled and self.dp_level == 'record'))
                 if bad]
@@ -410,6 +413,10 @@ class FLConfig(ExperimentConfig):
             raise ValueError("client-level DP averages the updates with uniform weights: "
                              "weights proportional to the client sizes would release "
                              "them and change the sensitivity. Drop --weight-by-samples.")
+        if self.target_subjects and self.has_batch_norm():
+            raise ValueError("client-level DP with target subjects and a batch norm: the "
+                             "model of a new subject combines the local batch norms of "
+                             "the clients, which are not private")
         if self.dp_accounting != "ours" or self.dp_compare_prirfed:
             raise ValueError("dp_accounting='prirfed' and dp_compare_prirfed are "
                              "record-level comparisons")

@@ -16,16 +16,20 @@ Gaussian noise and sends it. The server averages and maps back:
     other keys  theta_i - theta_t       theta_t + V      ambient
 
 The maps are those of rfl/federated/aggregation.py (AggregationRule.lift, .back): without
-clipping and noise each line is the rule itself with uniform weights. When the inverse
-map of retavg or pseavg is not defined at a client weight, that client sends the zero
-vector (its clipped update is then 0, still within the ball of radius C): the run must
-not stop on a condition that depends on the data of one client. The keys that never
+clipping and noise each line is the rule itself with uniform weights. When an update
+is not defined (the inverse map of retavg or pseavg, a failed decomposition) or not
+finite, its client sends the zero vector, still within the ball of radius C: the run
+must not stop on a condition that depends on the data of one client. The lifts are
+computed in float64 at W_t re-projected on the manifold, so that a tangent update is
+tangent to machine precision. The keys that never
 leave the client (FedBN layers, a FedPer head) are neither clipped nor noised, and need
 not be: they are not released.
 
 Noise. xi_i has std s per coordinate, projected on the tangent space for a tangent rule
 (Lemma 1 of DP-RFedProj: the projection of an isotropic ambient Gaussian is the tangent
-Gaussian). Two placements (`FLConfig.dp_secure_aggregation`):
+Gaussian). The simulation draws the sum of the k noises at once, a Gaussian of std
+s sqrt(k): the server's mean has the same law. Two placements
+(`FLConfig.dp_secure_aggregation`):
 
     False   s = sigma C            every upload is private against the server
     True    s = sigma C / sqrt(k)  secure aggregation: the server sees the sum only,
@@ -44,10 +48,22 @@ could face, N <= T: the budget records that bound too (eps_any_schedule), the co
 of the record-level accountant. No amplification by client sampling is claimed: the
 server draws and sees the participants.
 
-Outside the guarantee, as for record-level DP: the validation records (they drive the
-schedule, early stopping and the reported round when these are on) and the diagnostics
-of the round history (norms of the raw updates, geometry of the raw client weights).
-They are logs for the experimenter, never sent to the clients.
+Simulation, not deployment. The noise comes from a generator seeded by the run seed,
+which the result file records: anyone with the file can replay it. A deployment needs a
+cryptographic generator on each client. Secure aggregation is idealised: continuous
+noise (a real protocol works in a finite group, Kairouz et al. 2021, distributed
+discrete Gaussian), no dropout, no collusion (c colluding clients leave a noise of std
+sigma C sqrt((k - c) / k)).
+
+Outside the guarantee. At client level the validation and test records of a client
+belong to the protected unit. When they drive the plateau schedule, early stopping or
+the reported round, these choices leak them: the clean configuration is --report last,
+no early stopping and a schedule that reads no validation metric (cosine). The model
+given to new subjects combines the local batch norms of the clients, which are not
+private: FLConfig refuses targets with a batch norm under client-level DP. The
+diagnostics of the round history (norms of the raw updates, geometry of the raw client
+weights, training loss) are logs for the experimenter: they must not set C or any
+reported hyperparameter.
 """
 
 from __future__ import annotations
@@ -61,7 +77,8 @@ import torch
 from scipy.optimize import brentq
 
 from rfl.federated.privacy.accountant import gaussian_profile
-from rfl.geometry.stiefel import RetractionNotInvertible, tangent_projection
+from rfl.geometry.stiefel import polar_projection, tangent_projection
+from rfl.training.divergence import DIVERGENCE_ERRORS
 
 logger = logging.getLogger(__name__)
 
@@ -197,42 +214,58 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
     if bad:
         raise ValueError(f"client-level DP cannot noise integer keys {bad}: keep them on "
                          "the client")
-    base = {k: global_state[k].detach().to(client_state_dicts[0][k]) for k in keys}
+    dtype = {k: client_state_dicts[0][k].dtype for k in keys}
+    # float64 throughout, and W_t re-projected on St(n, p): a tangent lift is then
+    # tangent to machine precision, so that P(v + eps) = v + P eps holds exactly.
+    base = {k: global_state[k].detach().double() for k in keys}
+    for k in stiefel:
+        base[k] = polar_projection(base[k])
 
     def lifted(i: int) -> Optional[Dict[str, torch.Tensor]]:
+        """The update of client i, or None when it is not defined or not finite."""
         out = {}
         for k in keys:
             if k in stiefel:
                 try:
-                    v = rule.lift(base[k], client_stiefel[i][k].to(base[k]))
-                except RetractionNotInvertible:
+                    v = rule.lift(base[k], client_stiefel[i][k].double())
+                except DIVERGENCE_ERRORS:
                     return None
+                if rule.tangent:
+                    v = tangent_projection(base[k], v)
             else:
-                v = client_state_dicts[i][k].detach() - base[k]
-            out[k] = v.double()
+                v = client_state_dicts[i][k].detach().double() - base[k]
+            if not torch.isfinite(v).all():
+                return None
+            out[k] = v
         return out
 
-    total = {k: torch.zeros_like(base[k], dtype=torch.float64) for k in keys}
+    k_clients = len(client_state_dicts)
+    total = {k: torch.zeros_like(base[k]) for k in keys}
     norms, failed = [], 0
-    for i in range(len(client_state_dicts)):
+    for i in range(k_clients):
         v = lifted(i)
         if v is None:                    # the zero update (module docstring)
             failed += 1
-            v = {k: torch.zeros_like(total[k]) for k in keys}
+            norms.append(0.0)
+            continue
         norm = math.sqrt(sum(float((x ** 2).sum()) for x in v.values()))
         norms.append(norm)
         scale = min(1.0, C / norm) if norm > 0 else 1.0
         for k in keys:
-            xi = torch.randn(v[k].shape, generator=generator, dtype=torch.float64)
-            xi = xi.to(v[k].device) * float(noise_std)
-            if k in stiefel and rule.tangent:
-                xi = tangent_projection(base[k].double(), xi)
-            total[k] += scale * v[k] + xi
-    k_clients = len(client_state_dicts)
+            total[k] += scale * v[k]
+    # The k noises of std s sum to one Gaussian of std s sqrt(k): one draw per key has
+    # the law of the sum the server averages.
+    for k in keys:
+        xi = torch.randn(base[k].shape, generator=generator, dtype=torch.float64)
+        xi = xi.to(base[k].device) * (float(noise_std) * math.sqrt(k_clients))
+        if k in stiefel and rule.tangent:
+            xi = tangent_projection(base[k], xi)
+        total[k] += xi
     agg = {}
     for k in keys:
-        mean = (total[k] / k_clients).to(base[k].dtype)
-        agg[k] = rule.back(base[k], mean) if k in stiefel else base[k] + mean
+        mean = total[k] / k_clients
+        out = rule.back(base[k], mean) if k in stiefel else base[k] + mean
+        agg[k] = out.to(dtype[k])
     diag = {"dp_clip_frac": float(np.mean([n > C for n in norms])),
             "dp_update_norm": float(np.median(norms)),
             "dp_lift_failed": failed / k_clients}

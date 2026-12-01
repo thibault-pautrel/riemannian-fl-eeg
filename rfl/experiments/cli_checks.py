@@ -152,7 +152,7 @@ def dataset_errors(args, src: str):
                      "rank-deficient: their smallest eigenvalues are zero up to round-off. "
                      "--cov-regularization adds a diagonal floor (in the units of the "
                      "covariance, uV^2).")
-    if getattr(args, "dp_enabled", False):
+    if getattr(args, "dp_enabled", False) and getattr(args, "dp_level", "record") == "record":
         counts = client_trial_counts(src, list(args.subjects), args.subjects_per_client,
                                      args.task)
         if counts and args.client_partition == "iid":    # the same share for every client
@@ -303,10 +303,25 @@ def resolve_reeig_percentile(p, args, src: str) -> None:
     from rfl.experiments.analyze_covariances import floors_for
     try:
         args.epsilons = floors_for(src, args.hidden_dims, args.use_batch_norm, q,
-                                   args.floors_file,
-                                   input_bn=getattr(args, "input_batch_norm", False))
+                                   args.floors_file, input_bn=input_domain_tag(args))
     except (FileNotFoundError, KeyError) as e:
         p.error(str(e).strip("'\""))
+
+
+def input_domain_tag(args):
+    """Floors tag of the input batch norm (analyze_covariances.input_tag), from the
+    domain it normalises: the subject (a client of one subject, or statistics per
+    subject), a client of K subjects, or all the data (centralised runner, IID
+    clients). None without an input batch norm."""
+    from rfl.experiments.analyze_covariances import input_tag
+    if not getattr(args, "input_batch_norm", False):
+        return None
+    k = getattr(args, "subjects_per_client", None)
+    if k is None or getattr(args, "client_partition", "subject") == "iid":
+        return input_tag("all")
+    if k == 1 or getattr(args, "bn_per_subject", False):
+        return input_tag("subject")
+    return input_tag(int(k))
 
 
 def with_flags(message: str) -> str:

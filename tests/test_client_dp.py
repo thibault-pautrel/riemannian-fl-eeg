@@ -183,3 +183,37 @@ def test_federated_run_with_client_level_dp(tmp_path):
     h = r["round_history"]
     assert len(h["dp_clip_frac"]) == 4 and all(0 <= x <= 1 for x in h["dp_clip_frac"])
     assert r["config"]["dp_level"] == "client"
+
+
+def test_a_non_finite_update_is_zero_and_float32_lifts_are_tangent():
+    rule, glob, states, stiefel = _clients("rlavg", k=2, spread=0.1)
+    bad = stiefel[1]["bimap.weight"].clone()
+    bad[0, 0] = float("nan")
+    stiefel[1] = {"bimap.weight": bad}
+    states[1] = {**states[1], "bimap.weight": bad}
+    agg, diag = CL.private_aggregate(rule, glob, states, stiefel, C=1e6, noise_std=0.0,
+                                     generator=torch.Generator().manual_seed(0))
+    assert diag["dp_lift_failed"] == 0.5 and torch.isfinite(agg["bimap.weight"]).all()
+    # float32 clients: the lift is tangent to machine precision of float64.
+    rule, glob, states, stiefel = _clients("rlavg", k=1, spread=0.3)
+    f32 = [{k: v.float() for k, v in s.items()} for s in states]
+    st32 = [{k: v.float() for k, v in s.items()} for s in stiefel]
+    g32 = {k: v.float() for k, v in glob.items()}
+    agg, _ = CL.private_aggregate(_capture(rule, True), g32, f32, st32, C=1e6,
+                                  noise_std=0.0, generator=torch.Generator().manual_seed(0))
+    W = polar_projection(g32["bimap.weight"].double())
+    V = agg["bimap.weight"].double()
+    assert float((W.T @ V + V.T @ W).norm() / V.norm()) < 1e-6
+
+
+def test_client_level_refuses_targets_with_batch_norm_and_needs_noise():
+    from rfl.federated.fl_config import FLConfig
+    from rfl.federated.server import FLServer
+    from rfl.models.spdnet import create_spdnet
+    with pytest.raises(ValueError, match="not private"):
+        FLConfig(dp_enabled=True, dp_level="client", spdnet_use_batch_norm=True,
+                 subjects=[1, 2, 3], target_subjects=[3], dataset="BNCI2014_001")
+    cfg = FLConfig(dp_enabled=True, dp_level="client", device="cpu")
+    with pytest.raises(ValueError, match="without noise"):
+        FLServer(create_spdnet(n_classes=2, n_channels=4, hidden_dim=2), cfg,
+                 torch.device("cpu"))

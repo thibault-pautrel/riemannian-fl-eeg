@@ -98,6 +98,9 @@ class FLServer:
                           and getattr(config, "dp_level", "record") == "client")
         self._dp_generator = torch.Generator().manual_seed(int(config.seed) + 7_919)
         self._dp_diag: Dict[str, float] = {}
+        if self.client_dp and not float(config.dp_sigma) > 0:
+            raise ValueError("client-level DP without noise: calibrate sigma first "
+                             "(client_level.setup_client_dp)")
 
         # Best round for the selection metric, with a copy of its global state.
         self.best_round: Optional[int] = None
@@ -465,7 +468,9 @@ class FLServer:
 
         # A diverged client stops the run before its weights reach the aggregation, where
         # a NaN would raise another error than a divergence (rfl/training/divergence.py).
-        if checked_losses:
+        # Under client-level DP a client's divergence must not stop the run: its update
+        # becomes zero instead (rfl/federated/privacy/client_level.py).
+        if checked_losses and not self.client_dp:
             from rfl.training.divergence import check_finite
             check_finite(float(np.mean(checked_losses)), f"round {round_num}")
 

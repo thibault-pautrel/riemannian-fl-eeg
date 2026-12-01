@@ -35,10 +35,12 @@ eigenvalues left strictly above the previous floor (as for eps_2 above). With ba
 norm, the layer follows each ReEig (bn_position 'after_reeig') and whitens the matrices
 by their GAH mean (the library's `geometric_arithmetic_harmonic_mean`, the running mean
 of a layer whose bias is still the identity), so the next block sees matrices centred
-near the identity. With an input batch norm (--input-batch-norm, "inbn" in the floors
-file) block 1 sees the trace-normalised covariances whitened by the GAH mean of their
-subject, as a client of one subject normalises them, and the later blocks are those of
-the batch-norm case.
+near the identity. With an input batch norm (--input-batch-norm) block 1 sees the
+trace-normalised covariances whitened by the GAH mean of the domain the layer
+normalises, and the later blocks are those of the batch-norm case. One tag per domain:
+"inbn" (each subject: a client of one subject, or statistics per subject), "inbn_k<K>"
+(each client of K consecutive subjects, --client-sizes K) and "inbn_all" (all the data:
+the centralised model). The runners pick the tag (rfl/experiments/cli_checks.py).
 
 Writes covariance_analysis.json and covariance_analysis.txt in --output-dir. It never
 trains a model.
@@ -293,6 +295,12 @@ def floors_file(dataset: str, floors_dir: Optional[str] = None) -> str:
     return os.path.join(floors_dir, f"{dataset}.json")
 
 
+def input_tag(domain) -> str:
+    """Tag of the input-batch-norm floors for a domain: 'subject', 'all' or a client
+    size K."""
+    return {"subject": "inbn", "all": "inbn_all"}.get(domain, f"inbn_k{domain}")
+
+
 def input_whitened(covs: np.ndarray, groups: np.ndarray, trace_normalize: bool = True
                    ) -> np.ndarray:
     """The input of block 1 behind an input batch norm: each matrix (trace-normalised)
@@ -311,9 +319,10 @@ def write_floors(dataset: str, covs: np.ndarray, architectures: List[str], args,
     """Calibrate the floors of each architecture, with and without batch norm, at each
     percentile of args.percentiles, and write them to floors_file(dataset).
 
-    Layout: {"meta": ..., "architectures": {arch: {"nobn"|"bn"|"inbn": {"<q>": {"floors",
-    "exact", "clamped"}}}}}. "inbn" (input batch norm, module docstring) needs the
-    subject of each matrix, `groups`; without it the tag is left out. With args.per_block_percentiles, a deep architecture also
+    Layout: {"meta": ..., "architectures": {arch: {tag: {"<q>": {"floors", "exact",
+    "clamped"}}}}}, tag "nobn", "bn", or one input-batch-norm tag per domain (module
+    docstring, `input_tag`). These need the subject of each matrix, `groups`: without it
+    they are left out. With args.per_block_percentiles, a deep architecture also
     gets every combination of percentiles across its blocks, under keys "q1,q2,..."
     (`percentile_key`). An architecture or percentile whose floors cannot increase
     without batch norm is left out (the runner then refuses it). The architectures
@@ -322,11 +331,20 @@ def write_floors(dataset: str, covs: np.ndarray, architectures: List[str], args,
     per_block = bool(getattr(args, "per_block_percentiles", False))
     frames = [("nobn", covs, False, args.trace_normalize),
               ("bn", covs, True, args.trace_normalize)]
+    words = {"nobn": "without batch norm", "bn": "with batch norm"}
     if groups is not None:
-        frames.append(("inbn", input_whitened(covs, groups, args.trace_normalize),
-                       True, False))
-    words = {"nobn": "without batch norm", "bn": "with batch norm",
-             "inbn": "with input batch norm"}
+        from rfl.federated.fl_config import create_client_subject_mapping
+        groups = np.asarray(groups)
+        subjects = sorted(np.unique(groups).tolist())
+        domains = {"subject": groups, "all": np.zeros(len(groups), dtype=int)}
+        for k in getattr(args, "client_sizes", None) or []:
+            client_of = {s: c for c, g in enumerate(
+                create_client_subject_mapping(subjects, int(k))) for s in g}
+            domains[int(k)] = np.array([client_of[s] for s in groups.tolist()])
+        for dom, g in domains.items():
+            frames.append((input_tag(dom), input_whitened(covs, g, args.trace_normalize),
+                           True, False))
+            words[input_tag(dom)] = f"with input batch norm ({dom})"
     out: Dict[str, Any] = {}
     for arch in architectures:
         dims = [int(x) for x in arch.split(",")]
@@ -374,10 +392,10 @@ def write_floors(dataset: str, covs: np.ndarray, architectures: List[str], args,
 
 
 def floors_for(dataset: str, arch: str, batch_norm: bool, percentile,
-               path: Optional[str] = None, input_bn: bool = False) -> str:
+               path: Optional[str] = None, input_bn: Optional[str] = None) -> str:
     """The floors "e1,e2,..." of an architecture at a percentile (one for every block,
-    or a list of one per block), from the floors file. `input_bn`: the model has an
-    input batch norm (tag "inbn", with `batch_norm`).
+    or a list of one per block), from the floors file. `input_bn`: the tag of the input
+    batch norm of the model (`input_tag`), None without one.
 
     Raises:
         FileNotFoundError: without the floors file.
@@ -392,12 +410,12 @@ def floors_for(dataset: str, arch: str, batch_norm: bool, percentile,
             f"--datasets {dataset} --architectures {arch}")
     with open(path) as f:
         data = json.load(f)
-    tag = "inbn" if input_bn else ("bn" if batch_norm else "nobn")
+    tag = input_bn or ("bn" if batch_norm else "nobn")
     try:
         floors = data["architectures"][arch][tag][q]["floors"]
     except KeyError:
-        what = {"inbn": "with input batch norm", "bn": "with batch norm",
-                "nobn": "without batch norm"}[tag]
+        what = {"bn": "with batch norm", "nobn": "without batch norm"}.get(
+            tag, f"with input batch norm ({tag})")
         raise KeyError(f"{path}: no floors for --hidden-dims {arch} {what} at the {q}th "
                        "percentile (rerun analyze_covariances with these --architectures "
                        "and --percentiles, and --per-block-percentiles for one "
@@ -701,6 +719,9 @@ def main(argv=None):
                    help="With --architectures, also write every combination of "
                         "--percentiles across the blocks of a deep architecture "
                         "(--reeig-percentile q1 --reeig-percentile-2 q2).")
+    p.add_argument("--client-sizes", type=int, nargs="+", default=[],
+                   help="Also write the input-batch-norm floors of clients of these "
+                        "numbers of consecutive subjects (tags inbn_k<K>).")
     p.add_argument("--floors-dir", type=str, default=None,
                    help="Folder of the floors files (default $RFL_RESULTS/reeig_floors).")
     p.add_argument("--epsilon-candidates", type=float, nargs="+",

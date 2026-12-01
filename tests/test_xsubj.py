@@ -78,6 +78,27 @@ def test_input_batch_norm_sits_before_the_first_bimap_and_stays_local():
         create_spdnet(n_classes=2, n_channels=6, hidden_dim=4, input_batch_norm=True)
     without = create_spdnet(n_classes=2, n_channels=6, hidden_dim=4, use_batch_norm=True)
     assert not any("batch_norm_in" in k for k in without.state_dict())
+    # A re-centring: the bias of the input layer does not train.
+    assert not any(p.requires_grad for p in m.batch_norm_in.parameters())
+    assert all(p.requires_grad for p in m.batch_norm.parameters())
+
+
+@pytest.mark.parametrize("argv,tag", [
+    (["--subjects-per-client", "1"], "inbn"),
+    (["--subjects-per-client", "5"], "inbn_k5"),
+    (["--subjects-per-client", "5", "--bn-per-subject"], "inbn"),
+    (["--client-partition", "iid"], "inbn_all"),
+    (None, "inbn_all")])
+def test_the_floors_of_the_input_batch_norm_follow_its_domain(argv, tag):
+    from rfl.experiments.cli_checks import input_domain_tag
+    if argv is None:                                       # centralised runner
+        from rfl.experiments.run_centralized_experiment import _build_arg_parser
+        argv = []
+    else:
+        from rfl.experiments.run_federated_experiment import _build_arg_parser
+    a = _build_arg_parser().parse_args(["--dataset", "BNCI2014_001", "--use-batch-norm",
+                                        "--input-batch-norm", *argv])
+    assert input_domain_tag(a) == tag
 
 
 def test_input_batch_norm_option_config_and_floors(tmp_path):
@@ -96,20 +117,23 @@ def test_input_batch_norm_option_config_and_floors(tmp_path):
     rng = np.random.default_rng(0)
     A = rng.normal(size=(60, 8, 40))
     covs = A @ A.transpose(0, 2, 1) / 40
-    covs[30:] *= 50.0                              # a second subject of another scale
+    D = np.diag([10.0] + [1.0] * 7)
+    covs[30:] = D @ covs[30:] @ D                  # subjects 3 and 4: channel 0 dominates
     args = types.SimpleNamespace(percentiles=[5, 15], trace_normalize=True,
                                  max_subjects=0, exclude_subjects=[], max_samples=None,
                                  task="t", estimator="scm", resample=None,
                                  epsilon_clamp_percentile=15, floors_dir=str(tmp_path))
-    path = write_floors("D", covs, ["6"], args, groups=np.repeat([1, 2], 30))
+    args.client_sizes = [2]
+    path = write_floors("D", covs, ["6"], args, groups=np.repeat([1, 2, 3, 4], 15))
     data = json.loads(open(path).read())["architectures"]["6"]
-    assert set(data) == {"nobn", "bn", "inbn"}
-    inbn = float(floors_for("D", "6", True, 15, path, input_bn=True))
+    assert set(data) == {"nobn", "bn", "inbn", "inbn_all", "inbn_k2"}
+    inbn = float(floors_for("D", "6", True, 15, path, input_bn="inbn"))
     nobn = float(floors_for("D", "6", False, 15, path))
     assert inbn > 5 * nobn           # whitened matrices: spectrum near 1, not near 1/8
+    assert data["inbn"]["15"]["floors"] != data["inbn_all"]["15"]["floors"]
     path2 = write_floors("E", covs, ["6"], args)
     with pytest.raises(KeyError, match="with input batch norm"):
-        floors_for("E", "6", True, 15, path2, input_bn=True)
+        floors_for("E", "6", True, 15, path2, input_bn="inbn")
 
 
 def test_input_batch_norm_is_refused_without_batch_norm_on_the_command_line():
@@ -150,14 +174,14 @@ def test_per_subject_client_uses_the_statistics_of_each_subject():
                                subject_of=(subj[tr], subj[va], subj[te]))
     c.set_model(create_spdnet(n_classes=4, n_channels=N_CH, hidden_dim=4,
                               use_batch_norm=True, input_batch_norm=True))
-    order = []
-    hook = c.local_model.batch_norm_in.register_forward_pre_hook(
-        lambda m, a: order.append(c._current_subject))
-    for x, _ in c.batches("train", train=True):
-        assert {c._current_subject} <= {1, 2}
-        c.local_model(x)
-    hook.remove()
-    assert set(order) == {1, 2} and order != sorted(order)        # interleaved
+    steps = list(c.train_steps())
+    n_train = len(tr)
+    # One sub-batch per subject at each step (B = 8, two subjects: 4 each), every
+    # training trial once.
+    assert all([s for s, _, _ in step] == [1, 2] for step in steps[:-1])
+    assert sum(len(y) for step in steps for _, _, y in step) == n_train
+    assert all(len(y) >= 2 for step in steps for _, _, y in step)
+    assert max(len(y) for _, _, y in steps[0]) == 4
     c.train_local(2, torch.nn.CrossEntropyLoss(), 0.05)
     m1 = c._subject_buffers[1]["batch_norm_in.running_mean"].clone()
     m2 = c._subject_buffers[2]["batch_norm_in.running_mean"]
@@ -181,6 +205,11 @@ def test_per_subject_statistics_are_refused_where_they_mean_nothing():
                  fl_subjects_per_client=2)
     with pytest.raises(ValueError, match="a normalisation layer"):
         FLConfig(fl_bn_per_subject=True, fl_subjects_per_client=2)
+    with pytest.raises(ValueError, match="several subjects per client"):
+        FLConfig(spdnet_use_batch_norm=True, fl_bn_per_subject=True)
+    with pytest.raises(ValueError, match="federated training"):
+        FLConfig(spdnet_use_batch_norm=True, fl_bn_per_subject=True,
+                 fl_subjects_per_client=2, fl_local_only=True)
     with pytest.raises(SystemExit):              # one subject per client: no effect
         check_command(["--dataset", "BNCI2014_001", "--use-batch-norm",
                        "--bn-per-subject", "--save-dir", "x"])
@@ -253,10 +282,10 @@ def _fold_floors(dataset, archs):
 
     from rfl.experiments.analyze_covariances import PERCENTILES
     for k, targets in enumerate(L.folds(dataset)):
-        path = Path(L.floors_path(dataset, k))
+        path = Path(L.floors_path(dataset, k, "xsubj"))
         path.parent.mkdir(parents=True, exist_ok=True)
         table = {tag: {f"{q:g}": {"floors": [1e-4 * q]} for q in PERCENTILES}
-                 for tag in ("nobn", "bn", "inbn")}
+                 for tag in ("nobn", "bn", "inbn", "inbn_k5", "inbn_all")}
         path.write_text(json.dumps({"meta": {"exclude_subjects": targets},
                                     "architectures": {a: table for a in archs}}))
 
@@ -285,15 +314,22 @@ def test_cross_subject_plans_tuned_on_the_first_fold(xsubj):
     calib, main = xsubj("Cho2017")
     assert len(calib.FOLDS) == 10 and calib.TUNED == [0]
     step = calib.floors_step()
-    assert step.argv[-2:] == ["--architectures", "16"] and not step.done()
+    assert step.argv[-6:] == ["--architectures", "16", "--study", "xsubj",
+                              "--client-sizes", "5"] and not step.done()
     _fold_floors("Cho2017", ["16"])
     assert step.done()
+    c1 = G.plan_jobs("mi_xsubj_calib", "sweep1")
+    assert {j.arm for j in c1} == {"central_spdnet_bn_f0",
+                                   "fed_spdnet_projavg_shared_inbn_kalls_f0"}
+    pooled = [_parse(j) for j in c1 if j.entry == "fed"]
+    assert all(ns.subjects_per_client == 52 and ns.bn_per_subject for ns in pooled)
     _finish("mi_xsubj_calib", "sweep1")
     _finish("mi_xsubj_calib", "sweep2")
     s1 = G.plan_jobs("mi_xsubj", "sweep1")
     arms = {j.arm for j in s1}
     assert arms == {
-        "central_spdnet_bn_f0", "central_spdnet_inbn_f0",
+        "central_spdnet_bn_f0",
+        *(f"fed_spdnet_projavg_shared_{a}_kalls_f0" for a in ("bn", "inbn")),
         *(f"fed_spdnet_projavg_{h}_{a}_k{k}_f0" for h in ("shared", "fedper")
           for a in ("bn", "inbn") for k in ("1", "5", "5s")),
         *(f"fed_spdnet_local_bn_U{n}_f0" for n in (5, 10, 20))}
@@ -302,9 +338,11 @@ def test_cross_subject_plans_tuned_on_the_first_fold(xsubj):
         assert ns.target_subjects == L.folds("Cho2017")[0]
         assert ns.reeig_percentile == 5 and ns.bn_momentum == 0.3
         assert ns.input_batch_norm == ("_inbn_" in j.arm + "_")
+        assert ns.bn_recalibrate
         if j.arm.startswith("fed_spdnet_projavg"):
-            assert ns.subjects_per_client == (1 if "_k1_" in j.arm else 5)
-            assert ns.bn_per_subject == j.arm.endswith("5s_f0")
+            K = {"1": 1, "5": 5, "5s": 5, "alls": 52}[j.arm.split("_k")[1][:-3]]
+            assert ns.subjects_per_client == K
+            assert ns.bn_per_subject == j.arm.endswith("s_f0")
             assert ns.target_group_size == 5 and ns.fedbn
             assert ns.local_fc == ("_fedper_" in j.arm)
     _finish("mi_xsubj", "sweep1")
@@ -318,7 +356,7 @@ def test_cross_subject_plans_tuned_on_the_first_fold(xsubj):
         for j in jobs:
             ns = _parse(j)
             assert ns.target_subjects == L.folds("Cho2017")[k]
-            assert ns.floors_file == L.floors_path("Cho2017", k)
+            assert ns.floors_file == L.floors_path("Cho2017", k, "xsubj")
             assert j.lr == 0.1
             assert (ns.target_ns == L.NS["Cho2017"]) != ("_local_" in j.arm)
 
@@ -329,41 +367,56 @@ def test_cross_subject_subsets_and_liu2024(xsubj):
     assert main.KS == [5] and main.INPUTS == ["inbn"] and main.HEADS == ["fedper"]
     calib, main = xsubj("Liu2024")
     assert [type(s).__name__ for s in calib.arch_steps()] == ["Command", "tuple", "tuple"]
-    assert calib.floors_step().argv[-4:] == ["16", "12", "20", "8"]
+    assert calib.floors_step().argv[-8:-4] == ["16", "12", "20", "8"]
+    assert main.PIPELINE[1] == [("mi_xsubj_tslr", "final")]
     with pytest.raises(SystemExit, match="covers"):
         xsubj("BNCI2014_001")
 
 
-def test_analysis_tables_and_paired_tests(tmp_path):
+def test_analysis_tables_and_paired_tests(tmp_path, capsys):
     from rfl.analysis import xsubj as A
     rng = np.random.default_rng(0)
     root = tmp_path / "final"
     subjects = list(range(1, 9))
-    for arm, cfg in (("fed_spdnet_projavg_shared_bn_k5_f0",
-                      {"fl_subjects_per_client": 5}),
-                     ("fed_spdnet_projavg_shared_inbn_k5_f0",
-                      {"fl_subjects_per_client": 5, "spdnet_input_batch_norm": True}),
-                     ("fed_spdnet_projavg_shared_bn_k5s_f0",
-                      {"fl_subjects_per_client": 5, "fl_bn_per_subject": True})):
+    arms = (("fed_spdnet_projavg_shared_bn_k5_f0", {"fl_subjects_per_client": 5}),
+            ("fed_spdnet_projavg_shared_inbn_k5_f0",
+             {"fl_subjects_per_client": 5, "spdnet_input_batch_norm": True}),
+            ("fed_spdnet_projavg_shared_bn_k5s_f0",
+             {"fl_subjects_per_client": 5, "fl_bn_per_subject": True}))
+    for arm, cfg in arms:
         for seed in (101, 102):
+            d = root / arm / "lr0.1_B16_T3000" / f"seed{seed}"
+            d.mkdir(parents=True)
+            if arm.endswith("k5s_f0") and seed == 102:      # one diverged run
+                (d / "fl_results.json").write_text(json.dumps(
+                    {"config": {"seed": seed, **cfg}, "diverged": True}))
+                continue
             bonus = 5.0 * ("inbn" in arm)
             recs = [{"subject": s, "n": 0, "stats": st, "head": "shared",
                      "acc": (50 + bonus + rng.normal() + (st == "client")) / 100}
                     for s in subjects for st in ("pool", "client")]
-            d = root / arm / "lr0.1_B16_T3000" / f"seed{seed}"
-            d.mkdir(parents=True)
             (d / "fl_results.json").write_text(json.dumps({
-                "config": {"seed": seed, **cfg},
-                "target_metrics": {"records": recs, "groups": [subjects[:4], subjects[4:]]}}))
-    rec = A.records(str(root))
-    assert len(rec) == 3 * 2 * 8 * 2 and set(rec.k) == {5}
+                "config": {"seed": seed, "dataset": "BNCI2014_001", **cfg},
+                "fl_info": {"client_subjects": [[1, 2], [3, 4]]},
+                "target_metrics": {"records": recs,
+                                   "groups": [subjects[:4], subjects[4:]]}}))
+    rec, diverged = A.records(str(root))
+    assert len(rec) == 5 * 8 * 2 and set(rec.k) == {"5"} and len(diverged) == 1
     assert set(rec.train) == {"client", "subject"} and set(rec.input) == {"bn", "inbn"}
-    s = A.summary(rec)
-    assert len(s) == 3 * 2 and (s["count"] == 2).all()
+    s = A.summary(rec, diverged)
+    assert len(s) == 3 * 2 and set(s.subjects) == {8}
+    assert set(s[s.train == "subject"].diverged) == {1}
+    assert set(s[s.train == "subject"].seeds) == {1.0}          # the seed it has
     t = A.paired_tests(rec)
-    inp = t[(t.factor == "input") & (t.stats == "pool")].iloc[0]
+    inp = t[(t.family == "input") & (t.stats == "pool")].iloc[0]
     assert inp.mean_diff == pytest.approx(5.0, abs=1.0) and inp.n_subjects == 8
-    assert {"input", "train", "stats"} <= set(t.factor)
+    assert {"input", "train", "stats"} <= set(t.family)
     A.main([str(root), "--out", str(tmp_path / "x")])
+    assert "subjects without a result" in capsys.readouterr().out    # 9 of BNCI
     tex = (tmp_path / "x_tables.tex").read_text()
     assert "input BN" in tex and "pool / as trained" in tex
+    dup = root / arms[0][0] / "lr0.3_B16_T3000" / "seed101"
+    dup.mkdir(parents=True)
+    (dup / "fl_results.json").write_text(json.dumps({"config": {"seed": 101}}))
+    with pytest.raises(SystemExit, match="two results"):
+        A.records(str(root))
