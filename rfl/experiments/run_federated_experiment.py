@@ -222,6 +222,7 @@ def run_federated_experiment(
     if config.dp_enabled and config.dp_level == "client":
         from rfl.federated.privacy.client_level import setup_client_dp
         dp_budget = setup_client_dp(config, len(clients), verbose=verbose)
+        config.save(save_dir)        # with the calibrated sigma and sigma_bit
     elif config.dp_enabled:
         from rfl.federated.privacy.orchestration import setup_dp
         dp_budget = setup_dp(config, clients, global_model,

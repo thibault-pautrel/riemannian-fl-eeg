@@ -17,9 +17,12 @@ Gaussian noise and sends it. The server averages and maps back:
 
 The maps are those of rfl/federated/aggregation.py (AggregationRule.lift, .back): without
 clipping and noise each line is the rule itself with uniform weights. When an update
-is not defined (the inverse map of retavg or pseavg, a failed decomposition) or not
-finite, its client sends the zero vector, still within the ball of radius C: the run
-must not stop on a condition that depends on the data of one client. The lifts are
+is not defined (the inverse map of retavg or pseavg, a failed decomposition), not
+finite, or when the client's local training failed (FLServer.run_round), its client
+sends the zero vector, still within the ball of radius C: the run must not stop on a
+condition that depends on the data of one client. For the same reason each client's
+local training draws from a random stream of its own, seeded by (seed, round, client)
+(FLServer._client_rng): one client's data never shifts the randomness of another. The lifts are
 computed in float64 at W_t re-projected on the manifold, so that a tangent update is
 tangent to machine precision. The keys that never
 leave the client (FedBN layers, a FedPer head) are neither clipped nor noised, and need
@@ -71,15 +74,19 @@ noise (a real protocol works in a finite group, Kairouz et al. 2021, distributed
 discrete Gaussian), no dropout, no collusion (c colluding clients leave a noise of std
 sigma C sqrt((k - c) / k)).
 
-Outside the guarantee. At client level the validation and test records of a client
-belong to the protected unit. When they drive the plateau schedule, early stopping or
-the reported round, these choices leak them: the clean configuration is --report last,
-no early stopping and a schedule that reads no validation metric (cosine). The model
-given to new subjects combines the local batch norms of the clients, which are not
-private: FLConfig refuses targets with a batch norm under client-level DP. The
-diagnostics of the round history (norms of the raw updates, geometry of the raw client
-weights, training loss) are logs for the experimenter: they must not set C or any
-reported hyperparameter.
+What is private. The private transcript is the sequence of global iterates (the shared
+keys) and, with adaptive clipping, the noisy shares dp_inside_share and the values of
+dp_clip_C. Everything else written by a run is a log for the experimenter and is not
+private: the client sizes in fl_info, the per-client and pooled train, validation and
+test metrics, the round selected on the validation records (`selection`, the selected
+state in global_model_final.pt), reeig_activity, agg_seconds, dp_clip_frac,
+dp_update_norm, dp_lift_failed (raw counts and norms), and client_states.pt (the local
+keys). None of them may set C or a reported hyperparameter. At client level the
+validation and test records of a client belong to the protected unit: FLConfig refuses
+the plateau schedule, early stopping and report_rule 'selected' unless validation
+subjects (non-clients) drive them. The model given to new subjects combines the local
+batch norms of the clients, which are not private: FLConfig refuses targets with a
+batch norm. IID clients are refused: the protected unit is a subject's client.
 """
 
 from __future__ import annotations
@@ -95,6 +102,9 @@ from scipy.optimize import brentq
 from rfl.federated.privacy.accountant import gaussian_profile
 from rfl.geometry.stiefel import polar_projection, tangent_projection
 from rfl.training.divergence import DIVERGENCE_ERRORS
+
+# Failures of a lift: undefined inverse map, or a numerical failure (scipy, numpy).
+LIFT_ERRORS = DIVERGENCE_ERRORS + (ValueError, RuntimeError, np.linalg.LinAlgError)
 
 logger = logging.getLogger(__name__)
 
@@ -248,8 +258,9 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
         (aggregated state dict, diagnostics, number of updates inside the ball). The
         diagnostics are dp_clip_frac, the share of clipped updates, dp_update_norm, the
         median norm before clipping, and dp_lift_failed, the share of clients whose
-        update was not defined. The count is raw: only `update_clip` may read it, with
-        its noise.
+        update was not defined or whose training failed (raw logs, not private). The
+        number of updates inside the ball is raw too: only `update_clip` may read it,
+        with its noise.
     """
     from rfl.federated.aggregation import identify_batchnorm_keys
     stiefel = set(client_stiefel[0]) if client_stiefel else set()
@@ -274,9 +285,12 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
         out = {}
         for k in keys:
             if k in stiefel:
+                W = client_stiefel[i][k].double()
+                if not torch.isfinite(W).all():
+                    return None
                 try:
-                    v = rule.lift(base[k], client_stiefel[i][k].double())
-                except DIVERGENCE_ERRORS:
+                    v = rule.lift(base[k], W)
+                except LIFT_ERRORS:
                     return None
                 if rule.tangent:
                     v = tangent_projection(base[k], v)

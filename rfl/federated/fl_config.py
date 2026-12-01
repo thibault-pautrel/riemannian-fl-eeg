@@ -377,7 +377,13 @@ class FLConfig(ExperimentConfig):
                                   ("lr_schedule='plateau'", self.lr_schedule == 'plateau'),
                                   ("early_stop_patience > 0", self.early_stop_patience > 0))
                   if on]
-        if driven:
+        if driven and self.dp_level == "client" and not self.val_subjects:
+            raise ValueError(
+                f"client-level DP with {', '.join(driven)}: the validation records of the "
+                "clients would drive the released model outside the guarantee. Use "
+                "report_rule='last', no early stopping and no plateau schedule, or "
+                "validation subjects (val_subjects).")
+        if driven and self.dp_level != "client":
             warnings.warn(
                 f"dp_enabled with {', '.join(driven)}: the validation records drive the "
                 "training, and the guarantee does not cover them (docs/options.md, Differential privacy).",
@@ -445,6 +451,9 @@ class FLConfig(ExperimentConfig):
         if self.dp_accounting != "ours" or self.dp_compare_prirfed:
             raise ValueError("dp_accounting='prirfed' and dp_compare_prirfed are "
                              "record-level comparisons")
+        if self.fl_client_partition != "subject":
+            raise ValueError("client-level DP protects a client: with IID clients the "
+                             "trials of one subject spread over every client")
 
     def _validate_personalisation(self):
         """Check the personalisation settings (fl_local_fc, fl_local_only, re-fit)."""

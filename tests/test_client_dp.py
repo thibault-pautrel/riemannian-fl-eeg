@@ -317,3 +317,69 @@ def test_federated_run_with_adaptive_clipping(tmp_path):
     assert b["adaptive_clip"] and b["sigma_bit"] > 0
     assert b["realized_eps"] == pytest.approx(8.0, rel=1e-6)
     assert len(h["dp_clip_C"]) == 5 and h["dp_clip_C"][0] == pytest.approx(0.05)
+
+
+@pytest.mark.parametrize("name", ["retavg", "pseavg"])
+def test_a_non_finite_client_weight_is_a_zero_update_for_every_rule(name):
+    rule, glob, states, stiefel = _clients(name, k=2)
+    stiefel[0] = {"bimap.weight": torch.full_like(stiefel[0]["bimap.weight"], float("nan"))}
+    agg, diag, inside = CL.private_aggregate(rule, glob, states, stiefel, C=1e6,
+                                             noise_std=0.0,
+                                             generator=torch.Generator().manual_seed(0))
+    assert diag["dp_lift_failed"] == 0.5 and inside == 1
+    assert torch.isfinite(agg["bimap.weight"]).all()
+
+
+def test_client_level_refuses_validation_driven_choices_and_iid_clients():
+    from rfl.federated.fl_config import FLConfig
+    kw = dict(model_type="spdnet", dp_enabled=True, dp_level="client")
+    for bad in (dict(report_rule="selected"), dict(lr_schedule="plateau"),
+                dict(report_rule="selected", early_stop_patience=5)):
+        with pytest.raises(ValueError, match="validation records"):
+            FLConfig(**kw, **bad)
+    FLConfig(**kw, report_rule="selected", subjects=[1, 2, 3, 4], target_subjects=[4],
+             val_subjects=[3])
+    with pytest.raises(ValueError, match="IID"):
+        FLConfig(**kw, fl_client_partition="iid")
+
+
+def test_one_client_data_leaves_the_other_updates_unchanged(tmp_path, monkeypatch):
+    """Each client trains on a random stream of its own: changing the data of client 0
+    changes no other client's upload."""
+    from rfl.data.synthetic import generate_synthetic_spd, save_dataset
+    from rfl.experiments.run_federated_experiment import main
+    seen = {}
+    real = CL.private_aggregate
+
+    def spy(rule, glob, states, stiefel, *a, **kw):
+        seen.setdefault(tag, []).append([{k: v.clone() for k, v in s.items()}
+                                         for s in states])
+        return real(rule, glob, states, stiefel, *a, **kw)
+    monkeypatch.setattr(CL, "private_aggregate", spy)
+    from rfl.federated.client import FLClient
+    train = FLClient.train_local
+
+    def draws(self, *a, **kw):             # data-dependent draws, as dropout makes
+        if self.client_id == 0:
+            torch.rand(self.n_samples)
+        return train(self, *a, **kw)
+    monkeypatch.setattr(FLClient, "train_local", draws)
+    for tag, n0 in (("a", 40), ("b", 20)):
+        ds = generate_synthetic_spd(n_clients=3, samples_per_client=40, n_channels=6,
+                                    n_classes=2, seed=0)
+        ds = dict(ds)
+        c0 = dict(ds["clients"][0])
+        c0.update({k: v[:n0] for k, v in c0.items() if hasattr(v, "__len__")
+                   and len(v) == 40})
+        ds["clients"] = [c0] + list(ds["clients"][1:])
+        path = tmp_path / f"{tag}.npz"
+        save_dataset(ds, str(path))
+        main(["--synthetic-clients", str(path), "--model", "spdnet", "--hidden-dim", "4",
+              "--rounds", "1",
+              "--batch-size", "8", "--learning-rate", "0.05", "--device", "cpu",
+              "--dp-enabled", "--dp-level", "client", "--secure-aggregation",
+              "--dp-target-eps", "8", "--save-dir", str(tmp_path / tag)])
+    a, b = seen["a"][0], seen["b"][0]
+    assert any(not torch.equal(a[0][k], b[0][k]) for k in a[0])
+    for i in (1, 2):
+        assert all(torch.equal(a[i][k], b[i][k]) for k in a[i])

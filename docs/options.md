@@ -117,16 +117,22 @@ below about 0.15: with T = 300 and delta = 1e-5, from eps = 2 with 50 clients pe
 and from eps = 1 with 100. Below, the run warns and a fixed C is better. The round
 history records `dp_clip_C` and the noisy share `dp_inside_share`.
 
-What stays outside the guarantee. The validation and test records of a client belong
-to the protected unit: when they drive the plateau schedule, early stopping or the
-reported round, these choices leak them. The clean configuration is `--report last`,
-no early stopping and the cosine schedule. The model given to target subjects combines
-the clients' local batch norms, so targets with a batch norm are refused. The
-diagnostics `dp_clip_frac` and `dp_update_norm` (raw update norms) are for the
-experimenter only. The simulation is not a deployment: the noise comes from a generator
-seeded by the run seed, and `--secure-aggregation` is idealised (continuous noise, no
-dropout, no collusion). In the result tables, client-level runs have the accounting
-`client` or `client-secagg`, with the suffix `-adaptive` under adaptive clipping.
+What is private. The guarantee covers the sequence of global models and, with adaptive
+clipping, the noisy shares and the values of C. Everything else a run writes is a log
+for the experimenter: client sizes, train, validation and test metrics, the round
+selected on validation, `dp_clip_frac`, `dp_update_norm`, `dp_lift_failed`,
+`client_states.pt`. The validation and test records of a client belong to the
+protected unit, so under client-level DP the plateau schedule, early stopping and
+`--report selected` are refused, unless validation subjects (`--val-subjects`, not
+clients) drive them. The clean configuration is `--report last`, no early stopping and
+the cosine schedule. Also refused: targets with a batch norm (the model of a new subject
+combines the clients' local batch norms) and IID clients (the unit is a subject's
+client). Each client's local training draws from a random stream of its own, so one
+client's data never changes another's randomness. The simulation is not a deployment:
+the noise comes from a generator seeded by the run seed, and `--secure-aggregation` is
+idealised (continuous noise, no dropout, no collusion). In the result tables,
+client-level runs have the accounting `client` or `client-secagg`, with the suffix
+`-adaptive` under adaptive clipping.
 
 ## Data quantity
 

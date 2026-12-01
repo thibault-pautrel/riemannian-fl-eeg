@@ -30,9 +30,11 @@ The module also builds the clients: `create_fl_clients` for MOABB data and
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import time
+import zlib
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -48,7 +50,7 @@ from rfl.federated.aggregation import (
     polar_projection,
 )
 from rfl.federated.client import DATASET_SAMPLING_RATES, FLClient
-from rfl.training.divergence import DIVERGENCE_ERRORS
+from rfl.training.divergence import DIVERGENCE_ERRORS, TrainingDiverged
 from rfl.utils.metrics import macro_f1
 from rfl.utils.schedules import compute_round_lr  # noqa: F401  (re-exported)
 
@@ -62,6 +64,12 @@ def _client_class(config):
         from rfl.federated.privacy.dp_client import DPFLClient
         return DPFLClient
     return FLClient
+
+
+def _finite(state: Dict[str, torch.Tensor]) -> bool:
+    """Every floating tensor of `state` is finite."""
+    return all(bool(torch.isfinite(v).all()) for v in state.values()
+               if torch.is_tensor(v) and v.is_floating_point())
 
 
 class FLServer:
@@ -97,10 +105,12 @@ class FLServer:
         # Client-level DP: the noise of the updates, from its own generator.
         self.client_dp = (bool(getattr(config, "dp_enabled", False))
                           and getattr(config, "dp_level", "record") == "client")
-        self._dp_generator = torch.Generator().manual_seed(int(config.seed) + 7_919)
-        # Adaptive clipping: the noise of the clipping bits, from a generator of its
-        # own, so that runs with a fixed and an adaptive C share the update noise.
-        self._bit_generator = torch.Generator().manual_seed(int(config.seed) + 7_920)
+        # Adaptive clipping: the noise of the clipping bits has a generator of its own,
+        # so that runs with a fixed and an adaptive C share the update noise. Both are
+        # spawned from the run seed (independent streams, also across seeds).
+        updates, bits = np.random.SeedSequence([int(config.seed), 7_919]).spawn(2)
+        self._dp_generator = torch.Generator().manual_seed(int(updates.generate_state(1)[0]))
+        self._bit_generator = torch.Generator().manual_seed(int(bits.generate_state(1)[0]))
         self._dp_diag: Dict[str, float] = {}
         self._clip_C = float(getattr(config, "dp_clip_C", 1.0))     # adaptive: moves
         if self.client_dp and not float(config.dp_sigma) > 0:
@@ -176,8 +186,9 @@ class FLServer:
             # cost + geometry
             'agg_seconds': [],
             'proj_defect': [], 'client_disp': [], 'head_norm': [],
-            # client-level DP: share of clipped updates, median update norm, share of
-            # clients whose inverse map was undefined (zero update)
+            # client-level DP (raw logs, not private): share of clipped updates, median
+            # update norm, share of clients whose update was undefined or whose
+            # training failed (zero update)
             'dp_clip_frac': [], 'dp_update_norm': [], 'dp_lift_failed': [],
             # adaptive clipping: C of the round, noisy share of updates inside the ball
             'dp_clip_C': [], 'dp_inside_share': [],
@@ -467,14 +478,17 @@ class FLServer:
             # Client-level DP: the local keys to restore if the training fails.
             snapshot = client.local_state_dict() if self.client_dp else None
             try:
-                state_dict, metrics = client.train_local(
-                    n_epochs=self.config.fl_local_epochs,
-                    criterion=criterion,
-                    learning_rate=client_lr,
-                    is_spdnet=self.is_spdnet,
-                    apply_constraints=True,
-                    verbose=False,
-                )
+                with self._client_rng(round_num, client.client_id):
+                    state_dict, metrics = client.train_local(
+                        n_epochs=self.config.fl_local_epochs,
+                        criterion=criterion,
+                        learning_rate=client_lr,
+                        is_spdnet=self.is_spdnet,
+                        apply_constraints=True,
+                        verbose=False,
+                    )
+                if self.client_dp and not _finite(client.local_state_dict()):
+                    raise TrainingDiverged("non-finite local keys")
             except DIVERGENCE_ERRORS:
                 # Under client-level DP a client's data must not stop the run: its
                 # update becomes zero (rfl/federated/privacy/client_level.py).
@@ -657,8 +671,28 @@ class FLServer:
         weights = ([float(c.n_samples) for c in clients] if self.config.fl_weight_by_samples
                    else [1.0] * len(clients))
         model = new_subject_model(clients, state or self.global_state_dict, weights)
-        return subject_validation(model, self.held, self.config, self.device,
-                                  shared_head=not self.config.fl_local_fc)
+        try:
+            return subject_validation(model, self.held, self.config, self.device,
+                                      shared_head=not self.config.fl_local_fc)
+        except DIVERGENCE_ERRORS:
+            if not self.client_dp:
+                raise
+            return {"loss": float("nan"), "acc": float("nan"), "f1": float("nan")}
+
+    @contextlib.contextmanager
+    def _client_rng(self, round_num: int, client_id: Any):
+        """Client-level DP: the local training of each client draws from a random
+        stream of its own, seeded by (seed, round, client), so that one client's data
+        never shifts the randomness of another. A no-op otherwise."""
+        if not self.client_dp:
+            yield
+            return
+        cid = zlib.crc32(str(client_id).encode())
+        seed = np.random.SeedSequence([int(self.config.seed), int(round_num), cid, 31])
+        devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(int(seed.generate_state(1)[0]))
+            yield
 
     def evaluate_clients(self, clients: List[FLClient], criterion: nn.Module,
                          local_only: bool) -> Dict[str, Any]:
@@ -674,11 +708,20 @@ class FLServer:
 
         for client in clients:                 # every client, not just the participants
             # In local-only mode the global state is never updated.
-            if local_only:
-                evals = client.evaluate_local_model(criterion, splits=("val", "test"))
-            else:
-                evals = client.evaluate_global_model(
-                    self.global_state_dict, criterion, splits=("val", "test"))
+            try:
+                if local_only:
+                    evals = client.evaluate_local_model(criterion, splits=("val", "test"))
+                else:
+                    evals = client.evaluate_global_model(
+                        self.global_state_dict, criterion, splits=("val", "test"))
+            except DIVERGENCE_ERRORS:
+                # Client-level DP: one client's data must not stop the run.
+                if not self.client_dp:
+                    raise
+                failed = {'loss': float('nan'), 'acc': float('nan'),
+                          'f1_macro': float('nan'), 'n_samples': 0, 'predictions': [],
+                          'labels': []}
+                evals = {'val': failed, 'test': failed}
 
             v, t = evals['val'], evals['test']
             val_losses.append(v['loss']); val_accs.append(v['acc']); val_f1s.append(v['f1_macro'])
