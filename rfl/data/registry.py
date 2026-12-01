@@ -2,8 +2,9 @@
 
 `DATASET_CONFIGS` maps a dataset name to its classes, MOABB event names, subject ids,
 native sampling rate (Hz) and, where needed, sessions, epoch window (tmin, tmax in
-seconds) and `split_by_subject` (the random split stratified by subject and label). The MOABB classes are imported lazily by `get_moabb_class`, so this module
-works without moabb installed (the synthetic-data workflow needs no MOABB).
+seconds) and `split_by_subject` (the random split stratified by subject and label). The
+MOABB classes are imported lazily by `get_moabb_class`, so this module works without
+moabb installed (the synthetic-data workflow needs no MOABB).
 
 `DATASET_DEFAULTS` holds the SPDNet architecture used for each dataset in the two papers
 built on this code (DP-RFedProj, TMLR submission, Table 5, and the ICASSP 2027 paper):
