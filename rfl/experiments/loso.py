@@ -1,8 +1,8 @@
 """Inter-subject protocol: a model trained on source subjects, adapted to new subjects.
 
 Folds. Each subject is a target once. BNCI2014_001 and Weibo2014 leave one subject out
-(9 and 10 folds), PhysionetMI leaves out one of 10 groups of consecutive subjects
-(`folds`). A run of a fold gets the targets with --target-subjects.
+(9 and 10 folds), PhysionetMI, Cho2017 and Liu2024 leave out one of 10 groups of
+consecutive subjects (`folds`). A run of a fold gets the targets with --target-subjects.
 
 Split. The trials of every subject are split as in the within-subject protocol (the
 global stratified split of the run seed, rfl/data/data_utils.py:split_indices), then
@@ -26,6 +26,9 @@ batch norms averaged. For each target, N and statistics:
 
     stats   'none'     those layers as they are
             'pool'     running statistics recomputed on the unlabeled pool
+            'client'   recomputed on the pools of every subject of the target's new
+                       client (--target-group-size k > 1: the targets form new
+                       clients of about k consecutive subjects, `target_groups`)
             'labeled'  recomputed on the N x K labeled trials only (N > 0)
     head    'shared'     the trained head as it is (shared head and centralised model)
             'shared_ft'  logistic regression on the frozen trunk's features, with an
@@ -64,11 +67,13 @@ ROLES = ("adapt", "local")
 # Groups of target subjects: None, one subject per fold; k, k groups of consecutive
 # subjects.
 GROUPS: Dict[str, Optional[int]] = {"BNCI2014_001": None, "Weibo2014": None,
-                                    "PhysionetMI": 10}
+                                    "PhysionetMI": 10, "Cho2017": 10, "Liu2024": 10}
 # Calibration trials per class of the targets. PhysionetMI has about 19 trials per
-# class in the pool of a subject: its values are those of the data-quantity study.
+# class in the pool of a subject, Liu2024 about 17: their values are those of the
+# data-quantity study. Cho2017 has about 85.
 NS: Dict[str, List[int]] = {"BNCI2014_001": [0, 5, 10, 20], "Weibo2014": [0, 5, 10, 20],
-                            "PhysionetMI": [0, 3, 5, 10]}
+                            "PhysionetMI": [0, 3, 5, 10], "Cho2017": [0, 5, 10, 20],
+                            "Liu2024": [0, 3, 5, 10]}
 C_GRID = (0.01, 0.1, 1.0, 10.0, 100.0)          # the grid of run_tslr.py
 CV_FOLDS = 5
 
@@ -96,10 +101,17 @@ def validate(config) -> None:
     role = config.target_role
     if role not in ROLES:
         raise ValueError(f"target_role must be one of {ROLES}, got {role!r}")
+    k = int(getattr(config, "target_group_size", 1))
+    if k < 1:
+        raise ValueError(f"target_group_size must be at least 1, got {k}")
     if not targets:
-        if ns or role != "adapt":
-            raise ValueError("target_role and target_ns need target_subjects")
+        if ns or role != "adapt" or k != 1:
+            raise ValueError("target_role, target_ns and target_group_size need "
+                             "target_subjects")
         return
+    if k > 1 and role != "adapt":
+        raise ValueError("target_group_size groups the targets for their adaptation: "
+                         "use it with target_role 'adapt'")
     if config.data_path:
         raise ValueError("target_subjects needs a real dataset (--dataset)")
     if len(set(targets)) != len(targets):
@@ -151,6 +163,10 @@ def add_target_args(p: argparse.ArgumentParser, roles: bool = True) -> None:
     g.add_argument("--target-ns", type=int, nargs="+", default=[],
                    help="Calibration trials per class of the target adaptation (0: "
                         "unlabeled trials only). Empty: no adaptation.")
+    g.add_argument("--target-group-size", type=int, default=1,
+                   help="The targets form new clients of about this many consecutive "
+                        "subjects: the adaptation also recomputes the batch-norm "
+                        "statistics on the unlabeled trials of the whole new client.")
     if roles:
         g.add_argument("--target-role", default="adapt", choices=ROLES,
                        help="'local': the targets are the only clients (with "
@@ -161,7 +177,8 @@ def target_config(args) -> dict:
     """The inter-subject fields of the configuration, from parsed arguments."""
     return dict(target_subjects=[int(s) for s in args.target_subjects],
                 target_ns=[int(n) for n in args.target_ns],
-                target_role=getattr(args, "target_role", "adapt"))
+                target_role=getattr(args, "target_role", "adapt"),
+                target_group_size=int(args.target_group_size))
 
 
 def members(all_subjects: Sequence[int], config) -> List[int]:
@@ -257,11 +274,18 @@ def combine_local_norms(model, states: Sequence[Dict[str, Any]],
 
 def new_subject_model(clients: Sequence[Any], reported_state: Dict[str, Any],
                       weights: Sequence[float]):
-    """The reported federated model as a new subject receives it (module docstring)."""
+    """The reported federated model as a new subject receives it (module docstring).
+    With per-subject statistics, every subject of every client is one of the layers
+    combined, with its share of its client's weight."""
     model = copy.deepcopy(clients[0].local_model)
     model.load_state_dict(reported_state)
     if clients[0].use_fedbn and clients[0]._bn_buffer_names:
-        combine_local_norms(model, [c.local_model.state_dict() for c in clients], weights)
+        states, w = [], []
+        for c, wc in zip(clients, weights):
+            for state, share in c.norm_states():
+                states.append(state)
+                w.append(float(wc) * share)
+        combine_local_norms(model, states, w)
     return model
 
 
@@ -377,6 +401,15 @@ def _cv_seed(config, subject: int) -> int:
     return int(np.random.default_rng([int(config.seed), int(subject), 31]).integers(2 ** 31))
 
 
+def target_groups(subjects: Sequence[int], config) -> List[List[int]]:
+    """The new clients the targets form: round(n / k) runs of consecutive subjects
+    (k = --target-group-size), of sizes differing by at most one. A fold of 6 targets
+    with k = 5 is one new client of 6, not two of 3."""
+    from rfl.federated.fl_config import balanced_groups
+    k = int(getattr(config, "target_group_size", 1))
+    return balanced_groups(list(subjects), max(1, round(len(subjects) / k)))
+
+
 def _record(t: Target, n: int, stats: str, head: str, logits: np.ndarray,
             C: Optional[float]) -> Dict[str, Any]:
     return {"subject": t.subject, "n": n, "stats": stats, "head": head, "C": C,
@@ -407,13 +440,29 @@ def evaluate_targets(model, targets: Sequence[Target], config, device, n_classes
     ns = sorted(int(n) for n in config.target_ns)
     labeled_ns = [n for n in ns if n > 0]
     records: List[Dict[str, Any]] = []
+    groups = target_groups([t.subject for t in targets], config)
+    by_client = {}
+    if has_bn and len(groups) < len(targets):
+        for g in groups:
+            union = [t for t in targets if t.subject in g]
+            m = recalibrated(model, _dataset(config, np.concatenate([t.X_pool for t in union]),
+                                             np.concatenate([t.y_pool for t in union])), device)
+            by_client.update({s: m for s in g})
     for t in targets:
         test_ds = _dataset(config, t.X_test, t.y_test)
         pool_ds = _dataset(config, t.X_pool, t.y_pool)
         seed = _cv_seed(config, t.subject)
-        # Statistics of the sources, or of the pool: the same for every N.
-        for stats in ("none", "pool") if has_bn else ("none",):
-            m = recalibrated(model, pool_ds, device) if stats == "pool" else model
+        # Statistics of the sources, of the pool, or of the new client: the same for
+        # every N.
+        modes = (("none", "pool") + (("client",) if by_client else ())) if has_bn \
+            else ("none",)
+        for stats in modes:
+            if stats == "none":
+                m = model
+            elif stats == "client":
+                m = by_client[t.subject]
+            else:
+                m = recalibrated(model, pool_ds, device)
             F_pool, F_test = features(m, pool_ds, device), features(m, test_ds, device)
             if shared_head and 0 in ns:
                 records.append(_record(t, 0, stats, "shared", _logits(F_test, *shared), None))
@@ -434,14 +483,15 @@ def evaluate_targets(model, targets: Sequence[Target], config, device, n_classes
             for head, logits, C in _fitted_heads(F_lab, t.y_pool[pos], F_test, starts,
                                                  n_classes, seed):
                 records.append(_record(t, n, "labeled", head, logits, C))
-    out = _summary(records, targets, ns)
+    out = _summary(records, targets, ns, groups)
     if verbose:
         _print_summary(out)
     return out
 
 
-def _summary(records, targets, ns) -> Dict[str, Any]:
+def _summary(records, targets, ns, groups=None) -> Dict[str, Any]:
     return {"ns": ns, "subjects": [t.subject for t in targets],
+            "groups": groups or [[t.subject] for t in targets],
             "pool_sizes": {str(t.subject): int(len(t.y_pool)) for t in targets},
             "test_sizes": {str(t.subject): int(len(t.y_test)) for t in targets},
             "labeled_sizes": {str(t.subject): {str(n): int(len(p)) for n, p in t.labeled.items()}
@@ -583,16 +633,20 @@ def floors_path(dataset: str, fold: int) -> str:
     return floors_file(dataset, floors_dir(dataset, fold))
 
 
-def floors_ready(dataset: str, architectures: Sequence[str]) -> bool:
-    """Every fold has a floors file covering `architectures`, computed without the
-    targets of the fold as they are now."""
+def floors_ready(dataset: str, architectures: Sequence[str],
+                 tags: Sequence[str] = ()) -> bool:
+    """Every fold has a floors file covering `architectures` (with the floors of each
+    of `tags`, for example 'inbn'), computed without the targets of the fold as they
+    are now."""
     import json
     for k, targets in enumerate(folds(dataset)):
         path = Path(floors_path(dataset, k))
         if not path.exists():
             return False
         data = json.loads(path.read_text())
-        if (not all(a in data.get("architectures", {}) for a in architectures)
+        archs = data.get("architectures", {})
+        if (not all(a in archs and all(archs[a].get(t) for t in tags)
+                    for a in architectures)
                 or sorted(data.get("meta", {}).get("exclude_subjects", [])) != sorted(targets)):
             return False
     return True

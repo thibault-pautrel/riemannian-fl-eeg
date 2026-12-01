@@ -1,0 +1,245 @@
+"""Client-level differential privacy: clipped and noised client updates.
+
+Local training is plain (rfl/federated/client.py). In round t, with global state x_t and
+k participants drawn by the server, each participant forms its update in the vector
+space of the aggregation rule at x_t, clips its norm over all uploaded keys to C, adds
+Gaussian noise and sends it. The server averages and maps back:
+
+    u_i     = clip_C(lift_{x_t}(x_i)) + xi_i
+    x_{t+1} = back_{x_t}((1/k) sum_i u_i)
+
+    rule        lift(W_t, W_i)          back(W_t, V)     noise on the key
+    projavg     W_i - W_t               uf(W_t + V)      ambient
+    rlavg       P_{W_t}(W_i - W_t)      uf(W_t + V)      projected on T_{W_t}St
+    retavg      R_{W_t}^{-1}(W_i)       R_{W_t}(V)       projected on T_{W_t}St
+    pseavg      E_{W_t}^{-1}(W_i)       E_{W_t}(V)       projected on T_{W_t}St
+    other keys  theta_i - theta_t       theta_t + V      ambient
+
+The maps are those of rfl/federated/aggregation.py (AggregationRule.lift, .back): without
+clipping and noise each line is the rule itself with uniform weights. When the inverse
+map of retavg or pseavg is not defined at a client weight, that client sends the zero
+vector (its clipped update is then 0, still within the ball of radius C): the run must
+not stop on a condition that depends on the data of one client. The keys that never
+leave the client (FedBN layers, a FedPer head) are neither clipped nor noised, and need
+not be: they are not released.
+
+Noise. xi_i has std s per coordinate, projected on the tangent space for a tangent rule
+(Lemma 1 of DP-RFedProj: the projection of an isotropic ambient Gaussian is the tangent
+Gaussian). Two placements (`FLConfig.dp_secure_aggregation`):
+
+    False   s = sigma C            every upload is private against the server
+    True    s = sigma C / sqrt(k)  secure aggregation: the server sees the sum only,
+                                   whose noise has std sigma C
+
+Guarantee. Adjacency: the dataset of one client replaced by any other (substitution),
+the participation schedule public. In a round where client i takes part, the released
+upload (or sum) is a Gaussian mechanism of sensitivity 2C (two clipped updates differ by
+at most 2C) and noise std sigma C, so it is mu_r-GDP with mu_r = 2 / sigma. A round
+without client i does not depend on its data. Adaptive composition over the N_i rounds
+of client i gives sqrt(N_i) mu_r-GDP exactly (Dong et al., 2022, Cor. 2). The schedule
+is a function of the run seed, drawn before training and independent of the data, so
+N_max = max_i N_i is known in advance (`participation_counts`) and sigma is set for it
+(`calibrate_sigma`): the guarantee holds for this schedule. Over every schedule a client
+could face, N <= T: the budget records that bound too (eps_any_schedule), the convention
+of the record-level accountant. No amplification by client sampling is claimed: the
+server draws and sees the participants.
+
+Outside the guarantee, as for record-level DP: the validation records (they drive the
+schedule, early stopping and the reported round when these are on) and the diagnostics
+of the round history (norms of the raw updates, geometry of the raw client weights).
+They are logs for the experimenter, never sent to the clients.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+from scipy.optimize import brentq
+
+from rfl.federated.privacy.accountant import gaussian_profile
+from rfl.geometry.stiefel import RetractionNotInvertible, tangent_projection
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["draw_participants", "participation_counts", "round_mu", "epsilon_of_mu",
+           "calibrate_sigma", "setup_client_dp", "private_aggregate", "noise_std"]
+
+
+# --------------------------------------------------------------------------- #
+#  Participation schedule
+# --------------------------------------------------------------------------- #
+def draw_participants(rng: np.random.Generator, n_clients: int,
+                      fraction: float) -> Optional[np.ndarray]:
+    """Indices of the participants of one round: ceil(fraction * n) clients without
+    replacement, or None (every client, the generator untouched)."""
+    n = max(1, math.ceil(n_clients * float(fraction)))
+    if n >= n_clients:
+        return None
+    return rng.choice(n_clients, size=n, replace=False)
+
+
+def participation_counts(n_clients: int, fraction: float, rounds: int,
+                         seed: int) -> np.ndarray:
+    """Rounds in which each client takes part, over `rounds` rounds, for the schedule
+    of FLServer (generator seeded with seed + 9973, rfl/federated/server.py)."""
+    rng = np.random.default_rng(int(seed) + 9_973)
+    counts = np.zeros(n_clients, dtype=int)
+    for _ in range(int(rounds)):
+        idx = draw_participants(rng, n_clients, fraction)
+        counts[np.arange(n_clients) if idx is None else idx] += 1
+    return counts
+
+
+# --------------------------------------------------------------------------- #
+#  Accounting
+# --------------------------------------------------------------------------- #
+def round_mu(sigma: float) -> float:
+    """GDP parameter of one round of one client: sensitivity 2C over noise sigma C."""
+    return float("inf") if sigma <= 0 else 2.0 / float(sigma)
+
+
+def epsilon_of_mu(mu: float, delta: float) -> float:
+    """The smallest eps with delta_{G_mu}(eps) <= delta (exact for mu-GDP)."""
+    if mu <= 0:
+        return 0.0
+    if gaussian_profile(0.0, mu) <= delta:
+        return 0.0
+    hi = 1.0
+    while gaussian_profile(hi, mu) > delta:
+        hi *= 2.0
+    return float(brentq(lambda e: gaussian_profile(e, mu) - delta, 0.0, hi, xtol=1e-12))
+
+
+def calibrate_sigma(target_eps: float, target_delta: float,
+                    n_rounds: int) -> Tuple[float, float]:
+    """(sigma, mu): the noise multiplier for which a client of n_rounds rounds is
+    mu-GDP with delta_{G_mu}(target_eps) = target_delta."""
+    mu = float(brentq(lambda m: gaussian_profile(target_eps, m) - target_delta,
+                      1e-8, 1e3, xtol=1e-12))
+    return 2.0 * math.sqrt(max(1, int(n_rounds))) / mu, mu
+
+
+def setup_client_dp(config: Any, n_clients: int, verbose: bool = True) -> Dict[str, Any]:
+    """Calibrate sigma for the run, write it onto `config` (dp_sigma, the noise
+    multiplier) and return the budget saved in fl_results.json."""
+    counts = participation_counts(n_clients, config.fl_client_fraction,
+                                  config.fl_rounds, config.seed)
+    n_max = int(counts.max())
+    sigma, mu = calibrate_sigma(float(config.dp_target_eps),
+                                float(config.dp_target_delta), n_max)
+    config.dp_sigma = sigma
+    eps = epsilon_of_mu(mu, float(config.dp_target_delta))
+    eps_any = epsilon_of_mu(2.0 * math.sqrt(int(config.fl_rounds)) / sigma,
+                            float(config.dp_target_delta))
+    budget = {
+        "dp_enabled": True, "level": "client",
+        "secure_aggregation": bool(config.dp_secure_aggregation),
+        "C": float(config.dp_clip_C), "sigma": sigma, "mu_round": round_mu(sigma),
+        "mu": mu, "n_clients": int(n_clients), "client_fraction":
+            float(config.fl_client_fraction), "T": int(config.fl_rounds),
+        "rounds_per_client_max": n_max,
+        "rounds_per_client_mean": float(counts.mean()),
+        "target_eps": float(config.dp_target_eps), "delta": float(config.dp_target_delta),
+        "realized_eps": eps, "eps_any_schedule": eps_any,
+        "accounting": (
+            "client-level GDP, substitution of one client's dataset; per round of the "
+            "client a Gaussian mechanism of sensitivity 2C and noise sigma C (on the "
+            "upload, or on the sum under secure aggregation), so 2/sigma-GDP; exact "
+            "composition over the N_max rounds of the most frequent client, "
+            "mu = 2 sqrt(N_max) / sigma. The schedule is public: no amplification by "
+            "client sampling. Keys that stay on the client are not released."),
+    }
+    if verbose:
+        logger.info(f"[DP] client level: C={budget['C']:.4g} sigma={sigma:.4g} "
+                    f"(noise multiplier), N_max={n_max} rounds -> mu={mu:.4g}, "
+                    f"(eps={eps:.4g}, delta={config.dp_target_delta:.0e})"
+                    + (", secure aggregation" if config.dp_secure_aggregation else ""))
+    return budget
+
+
+# --------------------------------------------------------------------------- #
+#  The mechanism
+# --------------------------------------------------------------------------- #
+def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
+                      client_state_dicts: List[Dict[str, torch.Tensor]],
+                      client_stiefel: Optional[List[Dict[str, torch.Tensor]]],
+                      C: float, noise_std: float, generator: torch.Generator,
+                      fedbn: bool = True) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
+    """The private round of the module docstring.
+
+    Args:
+        rule: an AggregationRule (rfl/federated/aggregation.py).
+        global_state: state dict of the global model (x_t).
+        client_state_dicts: uploaded state dicts (their local keys are left out).
+        client_stiefel: BiMap weights per client (SPDNet), else None.
+        C: clip constant.
+        noise_std: std s of the noise each client adds.
+        generator: torch generator of the noise (CPU).
+        fedbn: the normalisation keys stay on the clients.
+
+    Returns:
+        (aggregated state dict, diagnostics: dp_clip_frac, the share of clipped
+        updates, dp_update_norm, the median norm before clipping, and dp_lift_failed,
+        the share of clients whose inverse map was not defined).
+    """
+    from rfl.federated.aggregation import identify_batchnorm_keys
+    stiefel = set(client_stiefel[0]) if client_stiefel else set()
+    if stiefel and rule.lift is None:
+        raise ValueError("this aggregation rule declares no lift and back maps: it has "
+                         "no client-level DP (rfl/federated/aggregation.py)")
+    local = identify_batchnorm_keys(client_state_dicts[0]) if fedbn else set()
+    keys = [k for k in client_state_dicts[0] if k not in local]
+    bad = [k for k in keys if not client_state_dicts[0][k].is_floating_point()]
+    if bad:
+        raise ValueError(f"client-level DP cannot noise integer keys {bad}: keep them on "
+                         "the client")
+    base = {k: global_state[k].detach().to(client_state_dicts[0][k]) for k in keys}
+
+    def lifted(i: int) -> Optional[Dict[str, torch.Tensor]]:
+        out = {}
+        for k in keys:
+            if k in stiefel:
+                try:
+                    v = rule.lift(base[k], client_stiefel[i][k].to(base[k]))
+                except RetractionNotInvertible:
+                    return None
+            else:
+                v = client_state_dicts[i][k].detach() - base[k]
+            out[k] = v.double()
+        return out
+
+    total = {k: torch.zeros_like(base[k], dtype=torch.float64) for k in keys}
+    norms, failed = [], 0
+    for i in range(len(client_state_dicts)):
+        v = lifted(i)
+        if v is None:                    # the zero update (module docstring)
+            failed += 1
+            v = {k: torch.zeros_like(total[k]) for k in keys}
+        norm = math.sqrt(sum(float((x ** 2).sum()) for x in v.values()))
+        norms.append(norm)
+        scale = min(1.0, C / norm) if norm > 0 else 1.0
+        for k in keys:
+            xi = torch.randn(v[k].shape, generator=generator, dtype=torch.float64)
+            xi = xi.to(v[k].device) * float(noise_std)
+            if k in stiefel and rule.tangent:
+                xi = tangent_projection(base[k].double(), xi)
+            total[k] += scale * v[k] + xi
+    k_clients = len(client_state_dicts)
+    agg = {}
+    for k in keys:
+        mean = (total[k] / k_clients).to(base[k].dtype)
+        agg[k] = rule.back(base[k], mean) if k in stiefel else base[k] + mean
+    diag = {"dp_clip_frac": float(np.mean([n > C for n in norms])),
+            "dp_update_norm": float(np.median(norms)),
+            "dp_lift_failed": failed / k_clients}
+    return agg, diag
+
+
+def noise_std(config: Any, n_participants: int) -> float:
+    """Std of the noise one client adds (module docstring, Noise)."""
+    s = float(config.dp_sigma) * float(config.dp_clip_C)
+    return s / math.sqrt(n_participants) if config.dp_secure_aggregation else s

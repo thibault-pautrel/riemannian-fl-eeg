@@ -61,8 +61,11 @@ Lee2019_MI, Liu2024. One client per subject by default. Data go to `$MNE_DATA` (
 | `--use-batch-norm` | SPD batch norm (EEGNet: `--eegnet-norm-type batch`), kept on each client unless `--no-fedbn` |
 | `--client-partition iid` | IID clients instead of one subject per client |
 | `--train-trials-per-class N` | keep N training trials per class and subject |
+| `--subjects-per-client 5 --bn-per-subject` | clients of 5 subjects, batch-norm statistics per subject |
+| `--input-batch-norm` | SPD batch norm on the input, before the first BiMap |
 | `--target-subjects S --target-ns 0 5` | inter-subject protocol: train without S, then adapt to S |
 | `--dp-enabled --dp-target-eps 10` | record-level differential privacy |
+| `--dp-enabled --dp-level client --secure-aggregation` | client-level differential privacy |
 
 Details in [docs/options.md](docs/options.md).
 
@@ -82,6 +85,7 @@ within 3000 rounds, and the model of the lowest validation loss is reported.
 | `mi_study` | All of them, for one dataset |
 | `mi_loso` (`_eegnet`, `_tslr`, `_study`) | What does a model trained on other subjects give a new subject, with N calibration trials? |
 | `mi_agg` (`_calib`) | How do the Stiefel aggregation rules interact with the client partition, the participation and the number of local epochs (two-block SPDNet, FedPer + FedBN)? |
+| `mi_xsubj` (`_calib`) | Does a federated SPDNet generalise to a new client of several subjects (clients of 1 or 5 subjects, input batch norm, statistics per client or per subject)? |
 
 ```bash
 export RFL_DATASET=BNCI2014_001
@@ -93,6 +97,7 @@ python -m rfl.analysis.stats results/mi_BNCI2014_001_bn/final --factor arch --by
 python -m rfl.analysis.datasize results/mi_BNCI2014_001_datasize*/final --out datasize --pairs
 python -m rfl.analysis.paper BNCI2014_001 --out paper/BNCI2014_001   # LaTeX tables and figures
 python -m rfl.analysis.aggregation results/mi_BNCI2014_001_agg/final --out agg   # mi_agg
+python -m rfl.analysis.xsubj results/mi_PhysionetMI_xsubj/final --out xsubj        # mi_xsubj
 ```
 
 On an HTCondor cluster, `bash condor/submit_dag.sh mi_study` runs the same pipeline as

@@ -22,8 +22,10 @@ fedavg is the rule of EEGNet, whose parameters are all Euclidean.
 The rules are looked up by name in AGGREGATION_RULES (end of this module): the server,
 FLConfig and the --aggregation option read it. A new rule is a function
 `<name>_aggregate` with the arguments of rlavg_aggregate, plus an entry in
-AGGREGATION_RULES. Differential privacy is unaffected: the clients privatise their
-updates and the server rule is post-processing.
+AGGREGATION_RULES. Record-level differential privacy is unaffected: the clients
+privatise their updates and the server rule is post-processing. Client-level DP
+(rfl/federated/privacy/client_level.py) clips and noises each update in the vector space
+of the rule: a Stiefel rule therefore also declares its `lift` and `back` maps.
 
 All non-Stiefel parameters (classifier, convolutions) are averaged in Euclidean space
 under every rule.
@@ -331,6 +333,14 @@ def pseavg_aggregate(
 # --------------------------------------------------------------------------- #
 #  Registry of the rules by name
 # --------------------------------------------------------------------------- #
+def _difference(W: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
+    return Y.clone() - W.clone()
+
+
+def _projected_sum(W: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
+    return polar_projection(W.clone() + V.clone())
+
+
 @dataclass(frozen=True)
 class AggregationRule:
     """A rule as the server calls it.
@@ -338,10 +348,16 @@ class AggregationRule:
     `aggregate(client_stiefel_matrices, client_state_dicts, global_model, weights,
     fedbn)` returns the aggregated state dict. `stiefel`: the rule keeps the BiMap
     weights on St(n, p), so it suits SPDNet and not EEGNet (fedavg is the converse).
+    `lift(W_t, W_i)` and `back(W_t, V)` write the rule on the Stiefel keys as
+    back(W_t, sum_i w_i lift(W_t, W_i)), for client-level DP; `tangent`: lift returns a
+    tangent vector at W_t (so the noise is projected on the tangent space).
     """
     aggregate: Callable[..., Dict[str, torch.Tensor]]
     stiefel: bool = True
     description: str = ""
+    lift: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+    back: Optional[Callable[[torch.Tensor, torch.Tensor], torch.Tensor]] = None
+    tangent: bool = False
 
 
 AGGREGATION_RULES: Dict[str, AggregationRule] = {
@@ -350,16 +366,20 @@ AGGREGATION_RULES: Dict[str, AggregationRule] = {
         stiefel=False, description="sum_i w_i x_i (EEGNet)"),
     "projavg": AggregationRule(
         lambda S, sds, g, w=None, fedbn=True: projavg_aggregate(S, sds, w, fedbn=fedbn),
-        description="uf(sum_i w_i W_i) (RFedProj)"),
+        description="uf(sum_i w_i W_i) (RFedProj)",
+        lift=_difference, back=_projected_sum),
     "rlavg": AggregationRule(
         lambda S, sds, g, w=None, fedbn=True: rlavg_aggregate(S, sds, g, w, fedbn=fedbn),
-        description="uf(W_t + sum_i w_i P_{W_t}(W_i - W_t)) (RFedRL)"),
+        description="uf(W_t + sum_i w_i P_{W_t}(W_i - W_t)) (RFedRL)",
+        lift=lifting, back=retraction, tangent=True),
     "retavg": AggregationRule(
         lambda S, sds, g, w=None, fedbn=True: retavg_aggregate(S, sds, g, w, fedbn=fedbn),
-        description="R_{W_t}(sum_i w_i R_{W_t}^{-1}(W_i)) (PriRFed)"),
+        description="R_{W_t}(sum_i w_i R_{W_t}^{-1}(W_i)) (PriRFed)",
+        lift=inverse_polar_retraction, back=retraction, tangent=True),
     "pseavg": AggregationRule(
         lambda S, sds, g, w=None, fedbn=True: pseavg_aggregate(S, sds, g, w, fedbn=fedbn),
-        description="E_{W_t}(sum_i w_i E_{W_t}^{-1}(W_i)) (PseAvg)"),
+        description="E_{W_t}(sum_i w_i E_{W_t}^{-1}(W_i)) (PseAvg)",
+        lift=pseudo_log, back=pseudo_exp, tangent=True),
 }
 
 

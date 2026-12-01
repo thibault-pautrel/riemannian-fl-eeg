@@ -4,13 +4,16 @@
 and DP settings. Personalisation and DP are independent: `_validate_fl` accepts every
 combination that keeps the DP guarantee and refuses the others with a message.
 Clients are formed by grouping consecutive subjects (subject-based, non-IID), so the
-number of clients is ceil(n_subjects / fl_subjects_per_client).
+number of clients is ceil(n_subjects / fl_subjects_per_client), with sizes that differ
+by at most one (`create_client_subject_mapping`).
 
 The train/val/test split sizes are the base config's `val_size` and `test_size`. The
 federated split is therefore identical to the centralized split at the same
-`data_split_seed`, which makes the two pipelines directly comparable. Under DP the
-private phase touches the training records only: the clip constant is fixed a priori
-and the models carry no normalisation layer with running statistics.
+`data_split_seed`, which makes the two pipelines directly comparable. Under record-level
+DP the private phase touches the training records only: the clip constant is fixed a
+priori and the models carry no normalisation layer with running statistics. Under
+client-level DP (dp_level='client') local training is plain and the clients privatise
+their updates (rfl/federated/privacy/client_level.py).
 """
 
 from __future__ import annotations
@@ -54,8 +57,13 @@ class FLConfig(ExperimentConfig):
     # fresh minibatch drawn without replacement, and the accountant composes
     # tau = epochs * ceil(m_max / B) steps per round, an upper bound for every client.
     fl_local_epochs: int = 1
-    # Number of consecutive subjects grouped into one client.
+    # Number of consecutive subjects grouped into one client (at most; the sizes differ by
+    # at most one, create_client_subject_mapping).
     fl_subjects_per_client: int = 1
+    # Running statistics of the normalisation layers per subject of a client, instead of
+    # per client (rfl/federated/client.py): batches of one subject, statistics of that
+    # subject. Needs FedBN, subject clients, and several subjects per client.
+    fl_bn_per_subject: bool = False
     # How the trials are dealt to the clients (real EEG only). The number of clients
     # and the train/val/test split are the same in both cases:
     #   'subject'  each client holds the trials of its subjects (non-IID: one subject,
@@ -164,6 +172,21 @@ class FLConfig(ExperimentConfig):
     # The transcript is C_q(G_mu0)^{(x) n_steps}-DP with
     # n_steps = T * local_epochs * ceil(m_max / B). See rfl/federated/privacy/.
     dp_enabled: bool = False
+    # Unit of privacy:
+    #   'record'  the record-level mechanism above (DP-RFedProj).
+    #   'client'  client-level DP (rfl/federated/privacy/client_level.py). Local training
+    #             is plain. Each participant lifts its update to the vector space of the
+    #             rule at the global point, clips its norm to C and adds Gaussian noise
+    #             before sending it. Substitution of a whole client: sensitivity 2C, a
+    #             round is (2/sigma)-GDP and the run sqrt(N)(2/sigma)-GDP for a client
+    #             that takes part in N rounds.
+    dp_level: Literal['record', 'client'] = 'record'
+    # Client level only. False: each client adds N(0, (sigma C)^2) to its update, so
+    # every upload is private against the server. True: secure aggregation, the server
+    # sees the sum only, and each client adds N(0, (sigma C)^2 / k) with k the
+    # participants of the round. The guarantee is the same, the noise on the mean is
+    # sqrt(k) times smaller.
+    dp_secure_aggregation: bool = False
     # Target (eps, delta) used to calibrate sigma.
     dp_target_eps: float = 10.0
     dp_target_delta: float = 1e-5
@@ -243,6 +266,18 @@ class FLConfig(ExperimentConfig):
                     "fl_fedbn=False shares the SPD batch norm, which needs a running "
                     "mean that can be combined across clients: bn_type 'mean_only' with "
                     f"a mean in {SHARED_MEAN_TYPES}. Keep FedBN for the other layers.")
+        if self.fl_bn_per_subject:
+            why = [w for w, bad in (
+                ("a normalisation layer", not self.has_batch_norm()),
+                ("FedBN (statistics kept on the client)", not self.fl_fedbn),
+                ("subject clients (--client-partition subject)",
+                 self.fl_client_partition != 'subject'),
+                ("a real dataset", bool(self.data_path)),
+                ("no head re-fit", bool(self.fl_head_refit_epochs.strip())),
+                ("no record-level DP", self.dp_enabled and self.dp_level == 'record'))
+                if bad]
+            if why:
+                raise ValueError("fl_bn_per_subject needs " + ", ".join(why))
         from rfl.federated.aggregation import rule_names
         if self.fl_aggregation not in rule_names():
             raise ValueError(f"fl_aggregation must be one of {', '.join(rule_names())} "
@@ -303,6 +338,10 @@ class FLConfig(ExperimentConfig):
             raise ValueError("dp_accountant_h must be positive")
         if self.dp_accounting not in ("ours", "prirfed"):
             raise ValueError("dp_accounting must be 'ours' or 'prirfed'")
+        if self.dp_level not in ("record", "client"):
+            raise ValueError(f"dp_level must be 'record' or 'client', got {self.dp_level!r}")
+        if self.dp_secure_aggregation and self.dp_level != "client":
+            raise ValueError("dp_secure_aggregation acts with dp_level='client'")
 
         # The validation records are outside the guarantee. Warn when they drive a
         # choice that the released model depends on.
@@ -315,6 +354,10 @@ class FLConfig(ExperimentConfig):
                 f"dp_enabled with {', '.join(driven)}: the validation records drive the "
                 "training, and the guarantee does not cover them (docs/options.md, Differential privacy).",
                 stacklevel=3)
+
+        if self.dp_level == "client":
+            self._validate_client_dp()
+            return
 
         # Settings where DP protects less than the transcript. They are valid, and kept
         # so that privacy and personalisation can be switched independently.
@@ -352,6 +395,24 @@ class FLConfig(ExperimentConfig):
                 "DP + EEGNet BatchNorm is unsound: batch statistics couple the records "
                 "of a batch, which breaks the 2C/B per-sample sensitivity. Use "
                 "--eegnet-norm-type none.")
+
+    def _validate_client_dp(self):
+        """Client-level DP: every value that leaves a client must be in the clipped,
+        noised update (rfl/federated/privacy/client_level.py)."""
+        if self.fl_local_only:
+            raise ValueError("client-level DP privatises the updates sent to the server: "
+                             "fl_local_only sends none")
+        if self.has_batch_norm() and not self.fl_fedbn:
+            raise ValueError("client-level DP with a shared batch norm: the running "
+                             "statistics would leave the client outside the clipped "
+                             "update. Keep FedBN (drop --no-fedbn).")
+        if self.fl_weight_by_samples:
+            raise ValueError("client-level DP averages the updates with uniform weights: "
+                             "weights proportional to the client sizes would release "
+                             "them and change the sensitivity. Drop --weight-by-samples.")
+        if self.dp_accounting != "ours" or self.dp_compare_prirfed:
+            raise ValueError("dp_accounting='prirfed' and dp_compare_prirfed are "
+                             "record-level comparisons")
 
     def _validate_personalisation(self):
         """Check the personalisation settings (fl_local_fc, fl_local_only, re-fit)."""
@@ -437,8 +498,11 @@ def create_client_subject_mapping(
 ) -> List[List[int]]:
     """Group consecutive subjects into clients (subject-based, non-IID partitioning).
 
-    When the number of subjects is not a multiple of `subjects_per_client`, the last
-    client is smaller than the others.
+    The subjects form ceil(n / subjects_per_client) clients of consecutive subjects
+    whose sizes differ by at most one, the larger ones first. When n is a multiple of
+    `subjects_per_client`, every client has exactly that many subjects. Otherwise no
+    client is left with a lone remainder: 96 subjects by 5 give 16 clients of 5 and 4
+    of 4, not 19 of 5 and one of 1.
 
     Args:
         subjects: subject IDs, in the order they are assigned.
@@ -453,8 +517,23 @@ def create_client_subject_mapping(
     Example:
         >>> create_client_subject_mapping([1, 2, 3, 4, 5, 6, 7, 8], 3)
         [[1, 2, 3], [4, 5, 6], [7, 8]]
+        >>> create_client_subject_mapping(list(range(1, 10)), 4)
+        [[1, 2, 3], [4, 5, 6], [7, 8, 9]]
     """
     if subjects_per_client < 1:
         raise ValueError("subjects_per_client must be at least 1")
-    return [subjects[i:i + subjects_per_client]
-            for i in range(0, len(subjects), subjects_per_client)]
+    subjects = list(subjects)
+    n_groups = -(-len(subjects) // subjects_per_client)
+    return balanced_groups(subjects, n_groups)
+
+
+def balanced_groups(items: List, n_groups: int) -> List[List]:
+    """`items` cut into `n_groups` runs of consecutive items, of sizes differing by at
+    most one, the larger ones first."""
+    q, r = divmod(len(items), max(1, n_groups))
+    out, start = [], 0
+    for g in range(n_groups):
+        size = q + (1 if g < r else 0)
+        out.append(items[start:start + size])
+        start += size
+    return [g for g in out if g]

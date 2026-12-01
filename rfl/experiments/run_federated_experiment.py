@@ -18,8 +18,10 @@ Personalisation (rfl/federated/client.py, rfl/federated/personalization.py):
 Normalisation layers (EEGNet --eegnet-norm-type batch, SPDNet --use-batch-norm) stay
 local by default (FedBN). --no-fedbn shares them.
 
-Privacy (--dp-enabled, rfl/federated/privacy/). Each local step is the privatised step of
-DP-RFedProj (rfl/federated/privacy/dp_grad.py)
+Privacy (--dp-enabled, rfl/federated/privacy/). With --dp-level client, local training is
+plain and each update is clipped and noised before it leaves the client
+(rfl/federated/privacy/client_level.py). With --dp-level record (the default), each
+local step is the privatised step of DP-RFedProj (rfl/federated/privacy/dp_grad.py)
 
     g~ = (1/B) sum_l clip_C( P_x grad f(x; z_l) ) + P_x xi,   xi ~ N(0, sigma^2 I),
 
@@ -217,7 +219,10 @@ def run_federated_experiment(
     # Before any training: fix C, calibrate sigma and record the realised budget.
     # setup_dp writes C and sigma onto the config, where DPFLClient reads them.
     dp_budget = None
-    if config.dp_enabled:
+    if config.dp_enabled and config.dp_level == "client":
+        from rfl.federated.privacy.client_level import setup_client_dp
+        dp_budget = setup_client_dp(config, len(clients), verbose=verbose)
+    elif config.dp_enabled:
         from rfl.federated.privacy.orchestration import setup_dp
         dp_budget = setup_dp(config, clients, global_model,
                              nn.CrossEntropyLoss(), device, verbose=verbose)
@@ -428,8 +433,10 @@ def run_federated_experiment(
                   f"{personalized['personalized_test_acc']:.4f}, "
                   f"F1={personalized['personalized_test_f1']:.4f}")
         if dp_budget is not None:
-            print(f"DP: C={dp_budget['C']:.4g}  sigma={dp_budget['sigma']:.4g}  "
-                  f"mu0={dp_budget['mu0']:.4g}  "
+            mu = (f"mu={dp_budget['mu']:.4g} over {dp_budget['rounds_per_client_max']} "
+                  "rounds (client level)" if dp_budget.get("level") == "client"
+                  else f"mu0={dp_budget['mu0']:.4g}")
+            print(f"DP: C={dp_budget['C']:.4g}  sigma={dp_budget['sigma']:.4g}  {mu}  "
                   f"(eps={dp_budget['realized_eps']:.4g}, "
                   f"delta={dp_budget['delta']:.0e})")
         print(f"Results: {save_dir}")
@@ -455,7 +462,7 @@ def _reeig_activity(clients: List[Any]) -> List[float]:
         m.eval()
         m.track_clipping = True
         m.reset_clip_stats()
-        for x, _ in c.val_loader:
+        for x, _ in c.batches("val"):
             m(x.to(c.device))
         k = m._clip_calls
         if k:
@@ -590,6 +597,10 @@ def _build_arg_parser():
                         "to the server, so it gives no privacy amplification.")
     g.add_argument("--weight-by-samples", action="store_true",
                    help="Weight aggregation by client sample count (default: uniform).")
+    g.add_argument("--bn-per-subject", action="store_true",
+                   help="Running statistics of the batch norms per subject of a client "
+                        "(batches of one subject) rather than per client. Needs FedBN "
+                        "and --subjects-per-client above 1.")
     g.add_argument("--no-fedbn", dest="fedbn", action="store_false",
                    help="Share the normalisation layers (EEGNet BatchNorm, SPD batch "
                         "norm) instead of keeping them on each client (FedBN). Trainable "
@@ -630,6 +641,14 @@ def _build_arg_parser():
     g.add_argument("--dp-enabled", action="store_true",
                    help="Record-level DP: per-sample tangent clipping, tangent Gaussian "
                         "noise and minibatch subsampling without replacement.")
+    g.add_argument("--dp-level", default="record", choices=["record", "client"],
+                   help="'record': record-level DP-RFedProj steps. 'client': plain local "
+                        "training, each update clipped to C and noised in the vector "
+                        "space of the aggregation rule (client-level DP).")
+    g.add_argument("--secure-aggregation", action="store_true",
+                   help="Client level: the server sees only the sum of the updates, so "
+                        "each client adds sigma C / sqrt(k) instead of sigma C (same "
+                        "guarantee).")
     g.add_argument("--dp-target-eps", type=float, default=10.0, help="Target epsilon.")
     g.add_argument("--dp-target-delta", type=float, default=1e-5)
     g.add_argument("--dp-clip-C", type=float, default=1.0,
@@ -792,6 +811,7 @@ def config_from_args(args) -> FLConfig:
         fl_client_fraction=args.client_fraction,
         fl_weight_by_samples=args.weight_by_samples,
         fl_fedbn=args.fedbn,
+        fl_bn_per_subject=args.bn_per_subject,
         # personalisation
         fl_local_fc=args.local_fc,
         fl_local_head_mode=args.local_head_mode,
@@ -803,6 +823,8 @@ def config_from_args(args) -> FLConfig:
         freeze_trunk=args.freeze_trunk,
         # privacy
         dp_enabled=args.dp_enabled,
+        dp_level=args.dp_level,
+        dp_secure_aggregation=args.secure_aggregation,
         dp_target_eps=args.dp_target_eps,
         dp_target_delta=args.dp_target_delta,
         dp_clip_C=args.dp_clip_C,
@@ -844,7 +866,8 @@ def default_run_name(config: FLConfig) -> str:
     The hash covers every setting except the seed and the output location, so two
     commands that differ in any option never share a directory.
     """
-    privacy = f"eps{config.dp_target_eps:g}" if config.dp_enabled else "nodp"
+    privacy = (("ceps" if config.dp_level == "client" else "eps")
+               + f"{config.dp_target_eps:g}") if config.dp_enabled else "nodp"
     pers = config.personalisation_name().replace("+", "-")
     from rfl.analysis.results import config_id
     return (f"{config.model_type}_{config.fl_aggregation}_{config.dataset}_{pers}_"

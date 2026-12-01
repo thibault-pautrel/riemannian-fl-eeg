@@ -102,7 +102,7 @@ def test_iid_clients_hold_the_trials_of_the_reduced_subjects(fake_moabb, monkeyp
         def __init__(self, **kw):
             self.subjects = kw["subjects"]
 
-        def prepare_data_from_splits(self, *splits, verbose=False):
+        def prepare_data_from_splits(self, *splits, verbose=False, subject_of=None):
             self.splits = [[row[x.tobytes()] for x in splits[j]] for j in (0, 2, 4)]
     monkeypatch.setattr(sv, "_client_class", lambda config: Stub)
 

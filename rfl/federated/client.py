@@ -8,6 +8,11 @@ Some state never leaves the client:
   class names. `config.fl_fedbn=False` shares them instead.
 * The classifier head, when `use_local_fc` is set (FedPer). It is stripped from the
   uploaded state dict, so each client keeps its own head.
+* With `config.fl_bn_per_subject`, the running statistics of the normalisation layers
+  are kept per subject of the client (domain-specific batch norm, Kobler et al.,
+  NeurIPS 2022). Every batch then holds the trials of one subject, the layers normalise
+  it with its own statistics and update the running statistics of that subject, and
+  evaluation uses them. The trainable parameters (SPD bias, head) stay per client.
 
 The key sets are computed once, in `set_model`, which also freezes the parameters that
 do not train during the rounds: the trunk with `config.freeze_trunk`, and a personal
@@ -19,6 +24,8 @@ m_i mod B records, with `config.optimizer` (Adam or SGD). With --stiefel project
 SPDNet step is followed by the polar projection of the BiMap weights
 (`SPDNet.project_stiefel`). With --stiefel trivialization the weights stay orthonormal
 by construction.
+Every pass over a split goes through `batches`, which loads the statistics of the
+subject of each batch in this mode, and iterates the DataLoader otherwise.
 rfl/federated/privacy/dp_client.py subclasses this class and overrides `train_local` only.
 """
 
@@ -39,6 +46,9 @@ from rfl.data.registry import get_sampling_rate
 from rfl.utils.metrics import macro_f1
 
 logger = logging.getLogger(__name__)
+
+# Prefix of the per-subject running statistics in `local_state_dict`.
+SUBJECT_KEY = "@subject/"
 
 # Native sampling rate (Hz) per dataset, from rfl/data/registry.py.
 DATASET_SAMPLING_RATES = {name: cfg['sampling_rate']
@@ -89,16 +99,27 @@ class FLClient:
 
         self.local_model: nn.Module | None = None
 
+        # Per-subject statistics (config.fl_bn_per_subject): the datasets of each
+        # subject and the running statistics of each subject.
+        self.per_subject = bool(getattr(config, "fl_bn_per_subject", False))
+        self._subject_data: Dict[Any, Dict[str, Any]] = {}
+        self._subject_buffers: Dict[Any, Dict[str, torch.Tensor]] = {}
+        self._current_subject = None
+
     # ------------------------------------------------------------------ #
     #  Data
     # ------------------------------------------------------------------ #
     def prepare_data_from_splits(self, X_train, y_train, X_val, y_val,
-                                 X_test, y_test, verbose: bool = True) -> Dict[str, Any]:
+                                 X_test, y_test, verbose: bool = True,
+                                 subject_of: Sequence[Sequence[Any]] | None = None
+                                 ) -> Dict[str, Any]:
         """Build the train, validation and test loaders from this client's arrays.
 
         The global split is made once by the server (`create_fl_clients_by_subject`).
         This method only wraps the arrays with `data.datasets.build_dataset`, using
-        `config.data_type` ('raw', 'covariance' or 'spd').
+        `config.data_type` ('raw', 'covariance' or 'spd'). With per-subject statistics,
+        `subject_of` gives the subject of each trial of the three splits, and each
+        subject gets its own datasets (the loaders then concatenate them).
 
         Returns:
             The `info` dict: n_channels, n_timepoints, n_classes, classes, n_train,
@@ -118,9 +139,25 @@ class FLClient:
             shrinkage=self.config.cov_shrinkage,
             regularization=self.config.cov_regularization,
         )
-        train_ds = build_dataset(X_train, y_train, kind, **ds_kwargs)
-        val_ds = build_dataset(X_val, y_val, kind, **ds_kwargs)
-        test_ds = build_dataset(X_test, y_test, kind, **ds_kwargs)
+        if self.per_subject:
+            if subject_of is None:
+                raise ValueError("per-subject statistics need the subject of each trial")
+            from torch.utils.data import ConcatDataset
+            arrays = {"train": (X_train, y_train), "val": (X_val, y_val),
+                      "test": (X_test, y_test)}
+            subs = [np.asarray(o) for o in subject_of]
+            self._subject_data = {}
+            for sub in sorted({x for o in subs for x in o.tolist()}):
+                self._subject_data[sub] = {
+                    split: build_dataset(X[o == sub], y[o == sub], kind, **ds_kwargs)
+                    for (split, (X, y)), o in zip(arrays.items(), subs)}
+            train_ds, val_ds, test_ds = (
+                ConcatDataset([d[split] for d in self._subject_data.values()])
+                for split in ("train", "val", "test"))
+        else:
+            train_ds = build_dataset(X_train, y_train, kind, **ds_kwargs)
+            val_ds = build_dataset(X_val, y_val, kind, **ds_kwargs)
+            test_ds = build_dataset(X_test, y_test, kind, **ds_kwargs)
 
         bs = int(self.config.batch_size)
         # A batch of one record has no batch statistics (SPD batch norm), or noisy ones
@@ -179,6 +216,15 @@ class FLClient:
         else:
             self._local_fc_param_names = set()
 
+        if self.per_subject:
+            if not self._bn_buffer_names:
+                raise ValueError("per-subject statistics need a normalisation layer kept "
+                                 "on the client (FedBN)")
+            initial = self._buffers()
+            self._subject_buffers = {s: {k: v.clone() for k, v in initial.items()}
+                                     for s in self._subject_data}
+            self._current_subject = None
+
         # Parameters that do not train during the rounds.
         if bool(getattr(self.config, "freeze_trunk", False)):
             freeze_trunk(self.local_model)
@@ -212,16 +258,91 @@ class FLClient:
         self.local_model.load_state_dict(state, strict=False)
 
     def local_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Copy of the keys that stay on the client (personal head, local normalisation)."""
+        """Copy of the keys that stay on the client (personal head, local normalisation),
+        with the statistics of each subject under '@subject/<subject>/<key>'."""
         state = self.local_model.state_dict()
-        return {k: state[k].detach().clone() for k in self._skip_keys() if k in state}
+        out = {k: state[k].detach().clone() for k in self._skip_keys() if k in state}
+        for sub, bufs in self._subject_buffers.items():
+            out.update({f"{SUBJECT_KEY}{sub}/{k}": v.clone() for k, v in bufs.items()})
+        return out
 
     def load_local_state(self, local_state: Dict[str, torch.Tensor]) -> None:
         """Restore keys saved by `local_state_dict`, leaving the shared keys as they are."""
         state = self.local_model.state_dict()
+        names = {str(s): s for s in self._subject_buffers}
         for k, v in local_state.items():
-            state[k] = v.clone()
+            if k.startswith(SUBJECT_KEY):
+                sub, key = k[len(SUBJECT_KEY):].split("/", 1)
+                self._subject_buffers[names[sub]][key] = v.clone()
+            else:
+                state[k] = v.clone()
         self.local_model.load_state_dict(state, strict=True)
+        self._current_subject = None
+
+    # ------------------------------------------------------------------ #
+    #  Batches, and the statistics of each subject
+    # ------------------------------------------------------------------ #
+    def _buffers(self) -> Dict[str, torch.Tensor]:
+        """Copies of the running statistics of the local normalisation layers."""
+        bufs = dict(self.local_model.named_buffers())
+        return {k: bufs[k].detach().clone() for k in sorted(self._bn_buffer_names)}
+
+    def use_subject(self, sub) -> None:
+        """Load the running statistics of subject `sub` into the model."""
+        if sub == self._current_subject:
+            return
+        bufs = dict(self.local_model.named_buffers())
+        with torch.no_grad():
+            for k, v in self._subject_buffers[sub].items():
+                bufs[k].copy_(v)
+        self._current_subject = sub
+
+    def keep_subject(self, sub) -> None:
+        """Store the running statistics of the model as those of subject `sub`."""
+        self._subject_buffers[sub] = self._buffers()
+
+    def batches(self, split: str, train: bool = False):
+        """(inputs, labels) of `split` ('train', 'val' or 'test').
+
+        Without per-subject statistics, the DataLoader of the split (shuffled for
+        training). With them, the batches of each subject, its statistics loaded
+        before each batch. In training (`train`) each subject is batched apart and the
+        batches of all subjects come in a random order, and the statistics a batch
+        updates are stored back as those of its subject.
+        """
+        loaders = {'train': self.train_loader, 'val': self.val_loader,
+                   'test': self.test_loader}
+        if split not in loaders:
+            raise ValueError(f"Unknown split {split!r} (expected train/val/test)")
+        if not self.per_subject:
+            yield from loaders[split]
+            return
+        bs = int(self.config.batch_size)
+        if not train:
+            for sub, data in self._subject_data.items():
+                self.use_subject(sub)
+                yield from make_loader(data[split], bs, shuffle=False)
+            return
+        queue = [(sub, b) for sub, data in self._subject_data.items()
+                 for b in make_loader(data[split], bs, shuffle=True,
+                                      avoid_single_batch=True)]
+        for i in torch.randperm(len(queue)).tolist():
+            sub, batch = queue[i]
+            self.use_subject(sub)
+            yield batch
+            self.keep_subject(sub)
+
+    def norm_states(self) -> List[Tuple[Dict[str, torch.Tensor], float]]:
+        """(state dict, share) of each normalisation domain of the client: the model,
+        or one per subject with its statistics and its share of the training trials."""
+        if not self.per_subject:
+            return [(self.local_model.state_dict(), 1.0)]
+        out = []
+        for sub, data in self._subject_data.items():
+            self.use_subject(sub)
+            out.append(({k: v.clone() for k, v in self.local_model.state_dict().items()},
+                        len(data['train']) / max(1, self.n_samples)))
+        return out
 
     def upload_state(self) -> Dict[str, torch.Tensor]:
         """Copy of the local state dict that is sent to the server.
@@ -309,7 +430,7 @@ class FLClient:
         total_samples = 0
 
         for epoch in range(n_epochs):
-            batches = self.train_loader
+            batches = self.batches('train', train=trainable)
             if verbose:
                 batches = tqdm(batches, leave=False, disable=None,   # off in job logs
                                desc=f"Client {self.client_id} epoch {epoch + 1}/{n_epochs}")
@@ -391,15 +512,9 @@ class FLClient:
             raise RuntimeError("Local model not set. Call set_model() first.")
         self.local_model.eval()
 
-        loaders = {'train': self.train_loader, 'val': self.val_loader,
-                   'test': self.test_loader}
         out: Dict[str, Dict[str, Any]] = {}
 
         for split in splits:
-            loader = loaders.get(split)
-            if loader is None:
-                raise ValueError(f"Unknown split {split!r} (expected train/val/test)")
-
             total_loss = 0.0
             correct = 0
             total = 0
@@ -407,7 +522,7 @@ class FLClient:
             labels_all: List[int] = []
 
             with torch.no_grad():
-                for inputs, labels in loader:
+                for inputs, labels in self.batches(split):
                     inputs = inputs.to(self.device, non_blocking=True)
                     labels = labels.to(self.device, non_blocking=True)
 

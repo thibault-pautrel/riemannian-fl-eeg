@@ -63,7 +63,8 @@ def _run_fed(tmp_path, *extra, name="fed"):
 # ----------------------------------------------------------------------- folds
 def test_folds_cover_every_subject_once():
     from rfl.data.registry import get_subjects
-    for ds, n in (("BNCI2014_001", 9), ("Weibo2014", 10), ("PhysionetMI", 10)):
+    for ds, n in (("BNCI2014_001", 9), ("Weibo2014", 10), ("PhysionetMI", 10),
+                  ("Cho2017", 10), ("Liu2024", 10)):
         f = L.folds(ds)
         assert len(f) == n
         flat = [s for g in f for s in g]
@@ -72,7 +73,7 @@ def test_folds_cover_every_subject_once():
     sizes = [len(g) for g in L.folds("PhysionetMI")]
     assert max(sizes) - min(sizes) <= 1
     with pytest.raises(SystemExit):
-        L.folds("Cho2017")
+        L.folds("Stieger2021")
 
 
 # ------------------------------------------------------------------ target split

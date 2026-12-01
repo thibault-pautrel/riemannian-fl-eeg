@@ -19,9 +19,12 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 # Defaults of the inter-subject fields, left out of to_dict (see there).
-TARGET_DEFAULTS = {"target_subjects": [], "target_role": "adapt", "target_ns": []}
+TARGET_DEFAULTS = {"target_subjects": [], "target_role": "adapt", "target_ns": [],
+                   "target_group_size": 1}
 # Fields added later, left out of to_dict at these defaults for the same reason.
-LATER_DEFAULTS = {**TARGET_DEFAULTS, "spdnet_reeig_percentile_2": None}
+LATER_DEFAULTS = {**TARGET_DEFAULTS, "spdnet_reeig_percentile_2": None,
+                  "spdnet_input_batch_norm": False, "fl_bn_per_subject": False,
+                  "dp_level": "record", "dp_secure_aggregation": False}
 
 
 @dataclass
@@ -102,6 +105,10 @@ class ExperimentConfig:
     target_role: str = 'adapt'
     # Calibration trials per class of the target adaptation (0: unlabeled trials only).
     target_ns: List[int] = field(default_factory=list)
+    # The targets form new clients of about this many consecutive subjects
+    # (create_client_subject_mapping). Above 1, the adaptation also recomputes the batch-
+    # norm statistics on the unlabeled trials of the whole new client ('client').
+    target_group_size: int = 1
 
     # ==================== Model ====================
     model_type: str = 'spdnet'          # 'spdnet' | 'eegnet'
@@ -134,6 +141,9 @@ class ExperimentConfig:
     spdnet_bn_momentum: float = 0.1            # running-statistics update rate (also EEGNet)
     spdnet_bn_norm_and_bias_mode: str = 'whitening'   # 'whitening' | 'parallel_transport'
     spdnet_bn_position: str = 'after_reeig'    # 'after_reeig' | 'before_reeig'
+    # One more SPD batch norm on the input, before the first BiMap (needs
+    # spdnet_use_batch_norm): [BN -> BiMap -> ReEig -> BN] -> ... (rfl/models/spdnet.py).
+    spdnet_input_batch_norm: bool = False
     # After training, set the running statistics of every batch norm (SPD batch norm, and
     # EEGNet BatchNorm) to the exact statistics of the layer's inputs on the training
     # data (rfl/models/bn_recalibration.py), instead of the momentum average.
@@ -322,6 +332,11 @@ class ExperimentConfig:
             raise ValueError("spdnet_bn_recalibrate needs a batch norm: SPDNet with "
                              "spdnet_use_batch_norm, or EEGNet with eegnet_norm_type "
                              "'batch'")
+        if self.spdnet_input_batch_norm and not (
+                self.model_type.lower() == 'spdnet' and self.spdnet_use_batch_norm):
+            raise ValueError("spdnet_input_batch_norm needs SPDNet with "
+                             "spdnet_use_batch_norm: the input layer takes the options "
+                             "of the block layers")
         if self.model_type.lower() == 'spdnet' and self.spdnet_use_batch_norm:
             from rfl.models.spdnet import validate_bn_options
             if self.batch_size < 2:
@@ -393,6 +408,8 @@ class ExperimentConfig:
                 'trace_normalize': self.spdnet_trace_normalize,
                 'stiefel': self.spdnet_stiefel,
             }
+            if self.spdnet_input_batch_norm:          # absent otherwise: same params
+                params['input_batch_norm'] = True
             if self.spdnet_use_batch_norm:
                 params.update(bn_type=self.spdnet_bn_type,
                               bn_mean_type=self.spdnet_bn_mean_type,

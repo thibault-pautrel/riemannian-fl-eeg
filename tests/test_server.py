@@ -323,7 +323,8 @@ def _partition_clients(monkeypatch, partition, n_subjects=4, per_subject=40):
         def __init__(self, client_id, subjects, **kw):
             self.client_id, self.subjects = client_id, subjects
 
-        def prepare_data_from_splits(self, Xtr, ytr, Xva, yva, Xte, yte, verbose=False):
+        def prepare_data_from_splits(self, Xtr, ytr, Xva, yva, Xte, yte, verbose=False,
+                                     subject_of=None):
             ids = [a[:, 0, 0].astype(int).tolist() for a in (Xtr, Xva, Xte)]
             seen.append((self.subjects, ids, [ytr, yva, yte]))
 

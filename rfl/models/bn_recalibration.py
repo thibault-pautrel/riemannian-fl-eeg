@@ -19,7 +19,9 @@ used as they are.
 
 In federated runs (`recalibrate_clients`):
 
-    FedBN and local-only   each client recalibrates its own layers on its own data
+    FedBN and local-only   each client recalibrates its own layers on its own data, or
+                           those of each of its subjects on the subject's data with
+                           per-subject statistics (rfl/federated/client.py)
     shared batch norm      each client computes its statistics, the server combines
                            them as the aggregation combines running statistics (SPD:
                            weighted mean in the layer's geometry, rfl/models/
@@ -66,6 +68,8 @@ def batchnorm_layers(model: nn.Module, loader) -> List[tuple]:
 def spd_batchnorm_layers(model: nn.Module) -> List[tuple]:
     """(name, module) of the SPD batch norms of an SPDNet, in forward order."""
     out = []
+    if getattr(model, "batch_norm_in", None) is not None:
+        out.append(("batch_norm_in", model.batch_norm_in))
     for i in range(int(getattr(model, "depth", 0))):
         name = "batch_norm" + ("" if i == 0 else f"_{i + 1}")
         mod = getattr(model, name, None)
@@ -77,6 +81,10 @@ def spd_batchnorm_layers(model: nn.Module) -> List[tuple]:
 def _sequential(loader) -> DataLoader:
     """Every training record once, in a fixed order (no shuffle, no dropped batch)."""
     return DataLoader(loader.dataset, batch_size=256, shuffle=False)
+
+
+def _sequential_of(dataset) -> DataLoader:
+    return DataLoader(dataset, batch_size=256, shuffle=False)
 
 
 @torch.no_grad()
@@ -145,6 +153,13 @@ def recalibrate_clients(clients: Sequence, shared: bool, weights: Sequence[float
         states: global state dicts updated with the combined values (shared batch norm).
     """
     if not clients:
+        return
+    if getattr(clients[0], "per_subject", False):        # FedBN only (FLConfig)
+        for c in clients:
+            for sub, data in c._subject_data.items():
+                c.use_subject(sub)
+                recalibrate(c.local_model, _sequential_of(data["train"]), device)
+                c.keep_subject(sub)
         return
     order = [n for n, _ in batchnorm_layers(clients[0].local_model, clients[0].train_loader)]
     for name in order:                     # call order: layer k after the layers before it

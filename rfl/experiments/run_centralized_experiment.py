@@ -655,6 +655,9 @@ def _add_spd_bn_args(p) -> None:
                    choices=BN_POSITIONS,
                    help="After the ReEig of each block (library SPDnet) or before it "
                         "(SPDNetBN). 'before_reeig' needs recalibrated ReEig floors.")
+    p.add_argument("--input-batch-norm", action="store_true",
+                   help="SPDNet: one more SPD batch norm on the input, before the first "
+                        "BiMap (needs --use-batch-norm). Kept on each client under FedBN.")
     p.add_argument("--bn-recalibrate", action="store_true",
                    help="After training, set the running statistics of every batch norm "
                         "(SPD batch norm, EEGNet BatchNorm) to the exact statistics of its "
@@ -669,7 +672,8 @@ def _spd_bn_config(args) -> dict:
                 spdnet_bn_momentum=args.bn_momentum,
                 spdnet_bn_norm_and_bias_mode=args.bn_norm_and_bias_mode,
                 spdnet_bn_position=args.bn_position,
-                spdnet_bn_recalibrate=args.bn_recalibrate)
+                spdnet_bn_recalibrate=args.bn_recalibrate,
+                spdnet_input_batch_norm=args.input_batch_norm)
 
 
 def apply_defaults(args, src: str):

@@ -3,7 +3,7 @@
 Architecture::
 
     SPD input (d x d)
-      -> [trace normalisation]
+      -> [trace normalisation] -> [input SPD batch norm]
       -> BiMap(d -> h_1)    Sigma -> W^T Sigma W,  W in St(d, h_1)
       -> ReEig(eps_1) -> [SPD batch norm]
       -> BiMap(h_1 -> h_2) -> ReEig(eps_2) -> [SPD batch norm] -> ...   (L >= 2 only)
@@ -66,8 +66,15 @@ floors of 0.01 to 0.8 with batch norm). The layers are those of yetanotherspdnet
 used as they are, and run in float64, as the library recommends: the input is cast
 to float64 before the layer and back to float32 after it. Block 1 uses the name
 `batch_norm`, later blocks `batch_norm_2`, ... Every key contains "batch_norm", which is
-how rfl/federated/aggregation.py keeps these layers on the client (FedBN). DP refuses them,
-since their running mean is updated on the private batch.
+how rfl/federated/aggregation.py keeps these layers on the client (FedBN). Record-level DP
+refuses them, since their running mean is updated on the private batch.
+
+Input batch norm (`input_batch_norm`, with `use_batch_norm`). One more layer of the same
+kind, `batch_norm_in`, on the d x d input after the trace normalisation and before the
+first BiMap: [BN -> BiMap -> ReEig -> BN] -> ... It centres each batch of covariances on
+its mean, as the re-centring of transfer learning (Zanini et al., 2018) does per subject,
+and so does it per client under FedBN. The floor of block 1 then sees whitened
+matrices, not trace-normalised ones: analyze_covariances calibrates it apart ("inbn").
 
 Convention (as in rfl/geometry/stiefel.py and yetanotherspdnet): a BiMap weight is tall,
 of shape (n_in, n_out) with n_out <= n_in and W^T W = I. The model has no dropout and
@@ -217,8 +224,10 @@ if SPDNET_AVAILABLE:
             hidden_dims: BiMap output dimension per block, non-increasing and all
                 <= input_dim. An int gives a single block.
             use_batch_norm: Add one SPD batch norm per block (module docstring). Not
-                allowed under DP, because its running mean would be updated on the
-                private batch (rfl/federated/privacy/dp_grad.py).
+                allowed under record-level DP, because its running mean would be
+                updated on the private batch (rfl/federated/privacy/dp_grad.py).
+            input_batch_norm: Add an SPD batch norm on the input, before the first
+                BiMap (module docstring). Needs `use_batch_norm`.
             epsilons: ReEig threshold per block, strictly increasing. A scalar is
                 broadcast to every block, which only passes validation at depth 1.
             seed: Seed of the BiMap initialisation. None uses the global RNG.
@@ -242,6 +251,7 @@ if SPDNET_AVAILABLE:
             n_classes: int,
             hidden_dims=16,
             use_batch_norm: bool = False,
+            input_batch_norm: bool = False,
             epsilons=1e-4,
             seed: Optional[int] = 42,
             trace_normalize: bool = True,
@@ -279,6 +289,9 @@ if SPDNET_AVAILABLE:
             if use_batch_norm and not BATCHNORM_AVAILABLE:
                 warnings.warn("BatchNormSPDMean requested but unavailable; disabling.")
                 use_batch_norm = False
+            if input_batch_norm and not use_batch_norm:
+                raise ValueError("input_batch_norm needs use_batch_norm: the input layer "
+                                 "takes the options of the block layers")
             # A batch norm between blocks breaks the separation argument (docstring).
             if not use_batch_norm:
                 validate_epsilons(eps, strict=strict_epsilons)
@@ -335,6 +348,10 @@ if SPDNET_AVAILABLE:
                         self._make_batch_norm(h) if self.use_batch_norm else None)
                 n_in = h
 
+            self.input_batch_norm = bool(input_batch_norm)
+            self.batch_norm_in = (self._make_batch_norm(input_dim)
+                                  if self.input_batch_norm else None)
+
             self.logeig = LogEig()
             self.vech = Vech()
 
@@ -364,8 +381,9 @@ if SPDNET_AVAILABLE:
             """SPD batch-norm modules in forward order (empty without batch norm)."""
             if not self.use_batch_norm:
                 return []
-            return [getattr(self, "batch_norm" + ("" if i == 0 else f"_{i+1}"))
-                    for i in range(self.depth)]
+            blocks = [getattr(self, "batch_norm" + ("" if i == 0 else f"_{i+1}"))
+                      for i in range(self.depth)]
+            return ([self.batch_norm_in] if self.input_batch_norm else []) + blocks
 
         def _bn(self, i: int, x: torch.Tensor) -> torch.Tensor:
             """Apply the batch norm of block i in float64, return float32."""
@@ -464,6 +482,8 @@ if SPDNET_AVAILABLE:
             if self.trace_normalize:
                 trace = x.diagonal(dim1=-2, dim2=-1).sum(-1).clamp(min=1e-8)
                 x = x / trace.unsqueeze(-1).unsqueeze(-1)
+            if self.input_batch_norm:
+                x = self._f32(self.batch_norm_in(x.double()))
 
             for i in range(self.depth):
                 bimap, reig = self._block(i)
@@ -493,6 +513,7 @@ if SPDNET_AVAILABLE:
         n_channels: int,
         hidden_dim: Optional[int] = None,
         use_batch_norm: bool = False,
+        input_batch_norm: bool = False,
         epsilon: float = 1e-4,
         seed: Optional[int] = 42,
         trace_normalize: bool = True,
@@ -514,6 +535,7 @@ if SPDNET_AVAILABLE:
             hidden_dim: Single-block output dimension. Defaults to
                 max(2, n_channels // 2).
             use_batch_norm: See `SPDNet`.
+            input_batch_norm: See `SPDNet`.
             epsilon: ReEig threshold, broadcast to every block when `epsilons` is
                 not given.
             seed: See `SPDNet`.
@@ -550,7 +572,8 @@ if SPDNET_AVAILABLE:
 
         return SPDNet(
             input_dim=n_channels, n_classes=n_classes, hidden_dims=dims,
-            use_batch_norm=use_batch_norm, epsilons=eps, seed=seed,
+            use_batch_norm=use_batch_norm, input_batch_norm=input_batch_norm,
+            epsilons=eps, seed=seed,
             trace_normalize=trace_normalize, track_clipping=track_clipping,
             strict_epsilons=strict_epsilons, **bn_options,
         )

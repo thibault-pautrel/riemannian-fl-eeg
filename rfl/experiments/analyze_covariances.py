@@ -35,7 +35,10 @@ eigenvalues left strictly above the previous floor (as for eps_2 above). With ba
 norm, the layer follows each ReEig (bn_position 'after_reeig') and whitens the matrices
 by their GAH mean (the library's `geometric_arithmetic_harmonic_mean`, the running mean
 of a layer whose bias is still the identity), so the next block sees matrices centred
-near the identity.
+near the identity. With an input batch norm (--input-batch-norm, "inbn" in the floors
+file) block 1 sees the trace-normalised covariances whitened by the GAH mean of their
+subject, as a client of one subject normalises them, and the later blocks are those of
+the batch-norm case.
 
 Writes covariance_analysis.json and covariance_analysis.txt in --output-dir. It never
 trains a model.
@@ -290,40 +293,60 @@ def floors_file(dataset: str, floors_dir: Optional[str] = None) -> str:
     return os.path.join(floors_dir, f"{dataset}.json")
 
 
-def write_floors(dataset: str, covs: np.ndarray, architectures: List[str], args) -> str:
+def input_whitened(covs: np.ndarray, groups: np.ndarray, trace_normalize: bool = True
+                   ) -> np.ndarray:
+    """The input of block 1 behind an input batch norm: each matrix (trace-normalised)
+    whitened by the GAH mean of its group (module docstring)."""
+    z = _frame(covs, trace_normalize)
+    groups = np.asarray(groups)
+    out = np.empty_like(z)
+    for g in np.unique(groups):
+        idx = np.flatnonzero(groups == g)
+        out[idx] = _gah_whiten(z[idx])
+    return out
+
+
+def write_floors(dataset: str, covs: np.ndarray, architectures: List[str], args,
+                 groups: Optional[np.ndarray] = None) -> str:
     """Calibrate the floors of each architecture, with and without batch norm, at each
     percentile of args.percentiles, and write them to floors_file(dataset).
 
-    Layout: {"meta": ..., "architectures": {arch: {"nobn"|"bn": {"<q>": {"floors",
-    "exact", "clamped"}}}}}. With args.per_block_percentiles, a deep architecture also
+    Layout: {"meta": ..., "architectures": {arch: {"nobn"|"bn"|"inbn": {"<q>": {"floors",
+    "exact", "clamped"}}}}}. "inbn" (input batch norm, module docstring) needs the
+    subject of each matrix, `groups`; without it the tag is left out. With args.per_block_percentiles, a deep architecture also
     gets every combination of percentiles across its blocks, under keys "q1,q2,..."
     (`percentile_key`). An architecture or percentile whose floors cannot increase
     without batch norm is left out (the runner then refuses it). The architectures
     already in the file and not listed here are kept. Returns the path.
     """
     per_block = bool(getattr(args, "per_block_percentiles", False))
+    frames = [("nobn", covs, False, args.trace_normalize),
+              ("bn", covs, True, args.trace_normalize)]
+    if groups is not None:
+        frames.append(("inbn", input_whitened(covs, groups, args.trace_normalize),
+                       True, False))
+    words = {"nobn": "without batch norm", "bn": "with batch norm",
+             "inbn": "with input batch norm"}
     out: Dict[str, Any] = {}
     for arch in architectures:
         dims = [int(x) for x in arch.split(",")]
-        out[arch] = {"nobn": {}, "bn": {}}
-        for bn in (False, True):
-            tag = "bn" if bn else "nobn"
+        out[arch] = {tag: {} for tag, *_ in frames}
+        for tag, z, bn, tn in frames:
             if per_block and len(dims) > 1:
-                grid = architecture_floor_grid(covs, dims, args.percentiles, bn,
-                                               trace_normalize=args.trace_normalize)
+                grid = architecture_floor_grid(z, dims, args.percentiles, bn,
+                                               trace_normalize=tn)
                 out[arch][tag] = {percentile_key(qs): r for qs, r in grid.items()}
             else:
                 for q in args.percentiles:
                     try:
-                        r = architecture_floors(covs, dims, float(q), bn,
-                                                trace_normalize=args.trace_normalize)
+                        r = architecture_floors(z, dims, float(q), bn, trace_normalize=tn)
                     except ValueError as e:
                         print(f"  {arch} q={q:g} {tag}: {e}")
                         continue
                     out[arch][tag][f"{float(q):g}"] = r
             r = out[arch][tag].get(f"{float(args.epsilon_clamp_percentile):g}")
             if r:
-                print(f"  {arch:>10} {'with' if bn else 'without'} batch norm, "
+                print(f"  {arch:>10} {words[tag]}, "
                       f"q={args.epsilon_clamp_percentile:g}: --hidden-dims {arch} "
                       f"--epsilons {','.join(f'{f:g}' for f in r['floors'])}   (clamps "
                       + ", ".join(f"{100 * c:.0f}%" for c in r["clamped"]) + ")")
@@ -351,9 +374,10 @@ def write_floors(dataset: str, covs: np.ndarray, architectures: List[str], args)
 
 
 def floors_for(dataset: str, arch: str, batch_norm: bool, percentile,
-               path: Optional[str] = None) -> str:
+               path: Optional[str] = None, input_bn: bool = False) -> str:
     """The floors "e1,e2,..." of an architecture at a percentile (one for every block,
-    or a list of one per block), from the floors file.
+    or a list of one per block), from the floors file. `input_bn`: the model has an
+    input batch norm (tag "inbn", with `batch_norm`).
 
     Raises:
         FileNotFoundError: without the floors file.
@@ -368,11 +392,13 @@ def floors_for(dataset: str, arch: str, batch_norm: bool, percentile,
             f"--datasets {dataset} --architectures {arch}")
     with open(path) as f:
         data = json.load(f)
+    tag = "inbn" if input_bn else ("bn" if batch_norm else "nobn")
     try:
-        floors = data["architectures"][arch]["bn" if batch_norm else "nobn"][q]["floors"]
+        floors = data["architectures"][arch][tag][q]["floors"]
     except KeyError:
-        raise KeyError(f"{path}: no floors for --hidden-dims {arch} "
-                       f"{'with' if batch_norm else 'without'} batch norm at the {q}th "
+        what = {"inbn": "with input batch norm", "bn": "with batch norm",
+                "nobn": "without batch norm"}[tag]
+        raise KeyError(f"{path}: no floors for --hidden-dims {arch} {what} at the {q}th "
                        "percentile (rerun analyze_covariances with these --architectures "
                        "and --percentiles, and --per-block-percentiles for one "
                        "percentile per block)") from None
@@ -413,7 +439,8 @@ def load_covariances(
     subject is represented and the total is at most `max_samples`.
 
     Returns:
-        Dict with 'covs' (N, C, C) float64, 'n_channels', 'n_timepoints' and 'n_classes'.
+        Dict with 'covs' (N, C, C) float64, 'subjects' (N,) (the subject of each
+        matrix), 'n_channels', 'n_timepoints' and 'n_classes'.
     """
     from rfl.data.data_utils import load_moabb_dataset, filter_binary_task, resolve_resample
     from rfl.data.datasets import build_dataset
@@ -421,7 +448,7 @@ def load_covariances(
     target = resolve_resample(resample, get_sampling_rate(dataset_name))
     rng = np.random.RandomState(seed)
     per = None if max_samples is None else max(1, max_samples // len(subjects))
-    covs, labels, shape = [], set(), None
+    covs, labels, shape, owner = [], set(), None, []
     for s in subjects:
         X, y, meta = load_moabb_dataset(dataset_name, [s], resample=target,
                                         fmin=8.0, fmax=32.0, verbose=False)
@@ -433,10 +460,11 @@ def load_covariances(
         ds = build_dataset(X, y, "covariance", estimator=estimator, shrinkage=shrinkage,
                            regularization=regularization)
         covs.append(np.asarray(ds.covs, dtype=np.float64))
+        owner.append(np.full(len(ds.covs), s))
         labels.update(np.unique(y).tolist())
         shape = X.shape
     covs = np.concatenate(covs)
-    return {"covs": covs, "n_channels": int(shape[1]),
+    return {"covs": covs, "subjects": np.concatenate(owner), "n_channels": int(shape[1]),
             "n_timepoints": int(shape[2]), "n_classes": len(labels)}
 
 
@@ -522,7 +550,8 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
             print(f"  [block2] {e}")
 
     if args.architectures:
-        write_floors(dataset_name, covs, args.architectures, args)
+        write_floors(dataset_name, covs, args.architectures, args,
+                     groups=loaded["subjects"])
 
     C, T = loaded["n_channels"], loaded["n_timepoints"]
     res = {

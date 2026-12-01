@@ -39,8 +39,9 @@ def _val_driven(a) -> bool:
 
 
 DP = ("dp_target_eps", "dp_target_delta", "dp_clip_C", "dp_accounting",
-      "dp_compare_prirfed", "dp_accountant_h")
-BN = ("bn_type", "bn_mean_type", "bn_norm_and_bias_mode", "bn_position")
+      "dp_compare_prirfed", "dp_accountant_h", "dp_level", "secure_aggregation")
+BN = ("bn_type", "bn_mean_type", "bn_norm_and_bias_mode", "bn_position",
+      "input_batch_norm")
 SPD = ("use_batch_norm", "hidden_dim", "epsilon", "hidden_dims", "epsilons",
        "trace_normalize", "stiefel", "reeig_percentile", "reeig_percentile_2")
 COV = ("cov_estimator", "cov_shrinkage", "cov_regularization")
@@ -82,6 +83,15 @@ RULES: List[Rule] = [
     (FEDERATION, lambda a: not a.local_only,
      "has no effect with --local-only (nothing is aggregated)"),
     (("local_head_mode",), lambda a: a.local_fc, "only acts with --local-fc"),
+    (("secure_aggregation",), lambda a: a.dp_level == "client",
+     "only acts with --dp-level client"),
+    (("dp_accountant_h", "dp_accounting", "dp_compare_prirfed"),
+     lambda a: a.dp_level == "record", "only acts with --dp-level record"),
+    (("bn_per_subject",), lambda a: a.subjects_per_client > 1,
+     "only acts with --subjects-per-client above 1 (one subject: per client)"),
+    (("bn_per_subject",), _bn_layer, "needs a batch norm (--use-batch-norm)"),
+    (("target_group_size",), lambda a: bool(a.target_subjects),
+     "only acts with --target-subjects"),
     (("calibration_val_fraction", "calibration_order", "reduced_subjects"),
      lambda a: a.train_trials_per_class is not None,
      "only acts with --train-trials-per-class"),
@@ -237,6 +247,10 @@ FIELD_FLAGS = {
     "fl_head_refit_epochs": "--head-refit-epochs", "fl_head_refit_lr": "--head-refit-lr",
     "fl_head_refit_selection": "--head-refit-selection", "fl_fedbn": "--no-fedbn",
     "fl_client_fraction": "--client-fraction", "fl_rounds": "--rounds",
+    "fl_bn_per_subject": "--bn-per-subject", "dp_level": "--dp-level",
+    "dp_secure_aggregation": "--secure-aggregation",
+    "fl_weight_by_samples": "--weight-by-samples",
+    "target_group_size": "--target-group-size",
     "fl_local_epochs": "--local-epochs", "freeze_trunk": "--freeze-trunk",
     "report_rule": "--report", "early_stop_patience": "--early-stop-patience",
     "early_stopping_patience": "--early-stopping-patience",
@@ -254,7 +268,8 @@ FIELD_FLAGS = {
     "train_trials_per_class": "--train-trials-per-class",
     "calibration_val_fraction": "--calibration-val-fraction",
     "calibration_order": "--calibration-order", "reduced_subjects": "--reduced-subjects",
-    "spdnet_bn_recalibrate": "--bn-recalibrate", "normalization_type": "--eegnet-input-norm", "spdnet_bn_momentum": "--bn-momentum",
+    "spdnet_bn_recalibrate": "--bn-recalibrate",
+    "spdnet_input_batch_norm": "--input-batch-norm", "normalization_type": "--eegnet-input-norm", "spdnet_bn_momentum": "--bn-momentum",
 }
 
 
@@ -288,7 +303,8 @@ def resolve_reeig_percentile(p, args, src: str) -> None:
     from rfl.experiments.analyze_covariances import floors_for
     try:
         args.epsilons = floors_for(src, args.hidden_dims, args.use_batch_norm, q,
-                                   args.floors_file)
+                                   args.floors_file,
+                                   input_bn=getattr(args, "input_batch_norm", False))
     except (FileNotFoundError, KeyError) as e:
         p.error(str(e).strip("'\""))
 

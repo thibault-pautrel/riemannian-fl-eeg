@@ -5,11 +5,12 @@ One call to `FLServer.run_round` does the following.
 1. Sample the participating clients and broadcast the global state to them. Clients
    keep their local keys (normalisation layers, personal head).
 2. Each participant trains locally: `config.optimizer` (Adam or SGD) in `FLClient`, or
-   the DP step of `DPFLClient` (per-sample tangent clipping plus noise) when
-   `config.dp_enabled`.
+   the DP step of `DPFLClient` (per-sample tangent clipping plus noise) under
+   record-level DP.
 3. Aggregate the returned state dicts with `config.fl_aggregation` (fedavg, projavg,
    rlavg, retavg or pseavg, see rfl/federated/aggregation.py) and update the global
-   model.
+   model. Under client-level DP each update is clipped and noised in the vector space
+   of the rule first (rfl/federated/privacy/client_level.py).
 4. Evaluate the global model on the validation and test split of every client.
 
 Metrics. The main metrics are pooled over the union of the clients' predictions
@@ -31,7 +32,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import math
 import time
 from typing import Any, Dict, List, Optional
 
@@ -55,8 +55,9 @@ logger = logging.getLogger(__name__)
 
 
 def _client_class(config):
-    """Return DPFLClient when `config.dp_enabled`, FLClient otherwise."""
-    if bool(getattr(config, "dp_enabled", False)):
+    """Return DPFLClient under record-level DP, FLClient otherwise."""
+    if (bool(getattr(config, "dp_enabled", False))
+            and getattr(config, "dp_level", "record") == "record"):
         from rfl.federated.privacy.dp_client import DPFLClient
         return DPFLClient
     return FLClient
@@ -89,8 +90,14 @@ class FLServer:
         # and the geometry diagnostics.
         self.needs_stiefel = self.is_spdnet
 
-        # Dedicated RNG for client sampling, independent of the global numpy state.
+        # Dedicated RNG for client sampling, independent of the global numpy state
+        # (the schedule client-level DP accounts for, client_level.participation_counts).
         self._participation_rng = np.random.default_rng(int(config.seed) + 9_973)
+        # Client-level DP: the noise of the updates, from its own generator.
+        self.client_dp = (bool(getattr(config, "dp_enabled", False))
+                          and getattr(config, "dp_level", "record") == "client")
+        self._dp_generator = torch.Generator().manual_seed(int(config.seed) + 7_919)
+        self._dp_diag: Dict[str, float] = {}
 
         # Best round for the selection metric, with a copy of its global state.
         self.best_round: Optional[int] = None
@@ -118,7 +125,11 @@ class FLServer:
         logger.info(f"[Server] Selection: {sel_key} ({'minimised' if sel_min else 'maximised'})"
                     + (f" -- drives {', '.join(uses)}" if uses
                        else " -- recorded only (last round reported)"))
-        if bool(config.dp_enabled):
+        if self.client_dp:
+            logger.info("[Server] Client-level DP: clipped, noised updates "
+                        + ("(secure aggregation)" if config.dp_secure_aggregation
+                           else "(noise added by each client)"))
+        elif bool(config.dp_enabled):
             logger.info("[Server] Local training: DP-RFedProj steps (record-level DP)")
         if bool(config.fl_local_fc):
             logger.info("[Server] Scope: SHARED TRUNK, PERSONAL HEAD (FedPer, head "
@@ -149,6 +160,9 @@ class FLServer:
             # cost + geometry
             'agg_seconds': [],
             'proj_defect': [], 'client_disp': [], 'head_norm': [],
+            # client-level DP: share of clipped updates, median update norm, share of
+            # clients whose inverse map was undefined (zero update)
+            'dp_clip_frac': [], 'dp_update_norm': [], 'dp_lift_failed': [],
         }
 
     # ------------------------------------------------------------------ #
@@ -221,8 +235,16 @@ class FLServer:
                   "fallback is loss-free.")
             strategy = 'fedavg'
 
-        agg = self._aggregate_rule(strategy, client_state_dicts,
-                                   client_stiefel_matrices, client_weights)
+        if self.client_dp:
+            from rfl.federated.privacy.client_level import noise_std, private_aggregate
+            agg, self._dp_diag = private_aggregate(
+                get_rule(strategy), self.global_state_dict, client_state_dicts,
+                client_stiefel_matrices, float(self.config.dp_clip_C),
+                noise_std(self.config, len(client_state_dicts)), self._dp_generator,
+                fedbn=self.fedbn)
+        else:
+            agg = self._aggregate_rule(strategy, client_state_dicts,
+                                       client_stiefel_matrices, client_weights)
         if not self.fedbn:
             self._share_spd_batchnorm(agg, client_state_dicts, client_weights)
         if self.config.freeze_trunk:
@@ -338,11 +360,11 @@ class FLServer:
         With every client selected the RNG is not used. Participation is visible to the
         server, so sampling gives no privacy amplification.
         """
-        fraction = float(self.config.fl_client_fraction)
-        n = max(1, math.ceil(len(clients) * fraction))
-        if n >= len(clients):
+        from rfl.federated.privacy.client_level import draw_participants
+        idx = draw_participants(self._participation_rng, len(clients),
+                                float(self.config.fl_client_fraction))
+        if idx is None:
             return clients
-        idx = self._participation_rng.choice(len(clients), size=n, replace=False)
         if verbose:
             logger.info(f"[Round {round_num}] Participating clients: {sorted(idx.tolist())}")
         return [clients[i] for i in idx]
@@ -458,6 +480,7 @@ class FLServer:
         agg_seconds = time.perf_counter() - t0
 
         diag = self._geometry_diagnostics(client_stiefel)
+        diag.update(self._dp_diag)
 
         del client_state_dicts, client_stiefel, client_sizes
         if torch.cuda.is_available():
@@ -789,7 +812,8 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
     Args:
         dataset_name: MOABB dataset name (rfl/data/registry.py).
         all_subjects: subject IDs to load.
-        subjects_per_client: consecutive subjects per client.
+        subjects_per_client: consecutive subjects per client, at most
+            (create_client_subject_mapping).
         config: an FLConfig.
         device: torch device.
         verbose: print the partition and split sizes.
@@ -914,9 +938,10 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
         if not tr:
             raise ValueError(f"client {client_id} (subjects {subs}) has no training "
                              "trial: a subject failed to load or holds too few trials.")
+        owner = meta['subject'].to_numpy()
         client.prepare_data_from_splits(
             X_all[tr], y_all[tr], X_all[va], y_all[va], X_all[te], y_all[te],
-            verbose=False)
+            verbose=False, subject_of=(owner[tr], owner[va], owner[te]))
         client.reduced = reduced
         clients.append(client)
 
