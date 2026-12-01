@@ -153,7 +153,7 @@ def test_mne_channel_counts_of_the_registry():
     from rfl.data.stats import eeg_channel_count
     expected = {"BNCI2014_001": 22, "Weibo2014": 60, "Cho2017": 64,
                 "Schirrmeister2017": 128, "PhysionetMI": 64, "Stieger2021": 62,
-                "Lee2019_MI": 62}
+                "Lee2019_MI": 62, "Liu2024": 29}
     assert {k: eeg_channel_count(k) for k in expected} == expected
 
 

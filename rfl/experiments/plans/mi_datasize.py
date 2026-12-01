@@ -51,6 +51,7 @@ DATASIZE = {
     "Cho2017": {"ns": [5, 10, 20, 40], "hetero": []},
     "PhysionetMI": {"ns": [3, 5, 10], "hetero": []},
     "Schirrmeister2017": {"ns": [5, 10, 20, 40], "hetero": []},
+    "Liu2024": {"ns": [3, 5, 10], "hetero": []},
 }
 SETTINGS_DS = DATASIZE[DATASET]
 N_SUBJECTS = len(DATASET_CONFIGS[DATASET]["subjects"])

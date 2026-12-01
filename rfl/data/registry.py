@@ -67,6 +67,14 @@ DATASET_CONFIGS: Dict[str, Dict[str, Any]] = {
         "tmin": 0.0,
         "tmax": 3.0,
     },
+    # Liu2024: 50 acute stroke patients, 29 EEG channels (the two EOG channels are not
+    # EEG), 20 trials per class in one session, imagery window of 4 s (MOABB interval).
+    "Liu2024": {
+        "n_classes": 2,
+        "events": ["left_hand", "right_hand"],
+        "subjects": list(range(1, 51)),
+        "sampling_rate": 500,
+    },
     "Lee2019_MI": {
         "n_classes": 2,
         "events": ["left_hand", "right_hand"],
@@ -98,6 +106,7 @@ MNE_PATH_KEYS: Dict[str, str] = {
     "PhysionetMI": "MNE_DATASETS_EEGBCI_PATH",
     "Stieger2021": "MNE_DATASETS_STIEGER2021_PATH",
     "Lee2019_MI": "MNE_DATASETS_LEE2019-MI_PATH",
+    "Liu2024": "MNE_DATASETS_LIU2024_PATH",
 }
 
 

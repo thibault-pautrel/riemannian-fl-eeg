@@ -46,7 +46,7 @@ python -m rfl.experiments.run_tslr --dataset BNCI2014_001 --mode local     # TS+
 ```
 
 Datasets: BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017, PhysionetMI, Stieger2021,
-Lee2019_MI. One client per subject by default. Data go to `$MNE_DATA` (default
+Lee2019_MI, Liu2024. One client per subject by default. Data go to `$MNE_DATA` (default
 `~/mne_data`). `--help` lists every option of a runner.
 
 ## Main options

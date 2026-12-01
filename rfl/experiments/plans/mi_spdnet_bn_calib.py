@@ -15,7 +15,8 @@ The protocol of the study:
    3 seeds: stage 1 tunes the learning rate and the batch size of each candidate
    architecture (q = 15), stage 2 the percentile q and, with batch norm, the momentum of
    the running mean. The best architecture is then kept (Schirrmeister2017: four
-   two-block candidates; the other datasets keep one block).
+   two-block candidates; Liu2024: four single blocks; the other datasets keep one
+   block).
 2. Study (mi_spdnet_bn). Every arm, centralised or federated, personalised or not, gets
    the same tuning (learning rate x batch size) with these settings fixed.
 
@@ -26,7 +27,8 @@ of the personalised-FL paper (arXiv:2609.29037), with SGD in place of Adam.
 
 A grid edge extends by itself (EXTEND, rfl/experiments/pipeline.py). The whole study
 runs as one HTCondor DAG: `bash condor/submit_dag.sh mi_spdnet_bn` (see mi_spdnet_bn).
-Runs: 63 per dataset (36 + 27), 252 for Schirrmeister2017, plus the extensions.
+Runs: 63 per dataset (36 + 27), 252 for Schirrmeister2017 and Liu2024, plus the
+extensions.
 `STUDY` below holds the settings of each dataset, shared with mi_spdnet_bn.
 """
 
@@ -57,7 +59,9 @@ FINAL_SEEDS = tuple(range(101, 111))
 # not tuned), the largest batch an extension may reach (about the smallest client
 # training set), and the candidate architectures (block dimensions). The single blocks are
 # those of rfl/data/registry.py (PhysionetMI: 16, as the other 64-channel dataset).
-# Schirrmeister2017 (128 channels) tries two blocks.
+# Schirrmeister2017 (128 channels) tries two blocks. Liu2024 (29 channels, about 30
+# training trials per subject) has no value from earlier papers: four single blocks
+# compete, and the batches stay below the client training set.
 STUDY = {
     "BNCI2014_001": {"batches": [64, 32, 128], "batch_max": 256, "architectures": ["16"]},
     "Weibo2014": {"batches": [64, 32, 128], "batch_max": 256, "architectures": ["20"]},
@@ -65,6 +69,8 @@ STUDY = {
     "PhysionetMI": {"batches": [32, 16, 64], "batch_max": 64, "architectures": ["16"]},
     "Schirrmeister2017": {"batches": [64, 32, 128], "batch_max": 256,
                           "architectures": ["64,32", "64,16", "32,16", "32,8"]},
+    "Liu2024": {"batches": [16, 8, 32], "batch_max": 32,
+                "architectures": ["16", "12", "20", "8"]},
 }
 if DATASET not in STUDY:
     raise SystemExit(f"RFL_DATASET={DATASET}: the batch-norm study covers {sorted(STUDY)} "
