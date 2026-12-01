@@ -158,6 +158,7 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
         # Client-level runs get their own accounting label, so that they never share a
         # cell with record-level runs at the same eps.
         "accounting": ((("client-secagg" if cfg.get("dp_secure_aggregation") else "client")
+                        + ("-adaptive" if cfg.get("dp_adaptive_clip") else "")
                         if cfg.get("dp_level") == "client" else cfg.get("dp_accounting"))
                        if private else None),
         "horizon": cfg.get("fl_rounds"),

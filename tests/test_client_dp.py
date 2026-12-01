@@ -229,12 +229,60 @@ def test_adaptive_clipping_accounting_and_update():
     assert sigma == pytest.approx(plain / math.sqrt(0.9))     # the update pays the bit
     # Without bit noise, C moves to the target quantile of fixed update norms.
     cfg = SimpleNamespace(dp_sigma_bit=1e-12, dp_secure_aggregation=True,
-                          dp_clip_lr=0.2, dp_clip_quantile=0.5)
+                          dp_clip_lr=0.2, dp_clip_quantile=0.5, dp_clip_C=5.0)
     norms = np.linspace(0.1, 2.0, 41)
     C, g = 5.0, torch.Generator().manual_seed(0)
     for _ in range(300):
         C, share = CL.update_clip(C, int((norms <= C).sum()), len(norms), cfg, g)
     assert C == pytest.approx(np.median(norms), rel=0.1)
+    # C stays within 100 times its start, whatever the share.
+    for n_inside in (0, 41):
+        C = 5.0
+        for _ in range(2000):
+            C, _ = CL.update_clip(C, n_inside, 41, cfg, g)
+        assert C == pytest.approx(500.0 if n_inside == 0 else 0.05)
+
+
+def test_adaptive_clipping_needs_secure_aggregation_and_calibrated_bits():
+    from rfl.federated.fl_config import FLConfig
+    from rfl.federated.server import FLServer
+    from rfl.models.spdnet import create_spdnet
+    kw = dict(model_type="spdnet", dp_enabled=True, dp_level="client",
+              dp_adaptive_clip=True)
+    with pytest.raises(ValueError, match="secure aggregation"):
+        FLConfig(**kw)
+    with pytest.raises(ValueError, match="dp_enabled"):
+        FLConfig(model_type="spdnet", dp_adaptive_clip=True)
+    with pytest.raises(ValueError, match="dp_clip_lr"):
+        FLConfig(**kw, dp_secure_aggregation=True, dp_clip_lr=5.0)
+    cfg = FLConfig(**kw, dp_secure_aggregation=True)
+    cfg.dp_sigma = 10.0
+    model = create_spdnet(n_classes=2, n_channels=4, hidden_dim=3)
+    with pytest.raises(ValueError, match="clipping bits"):
+        FLServer(model, cfg, torch.device("cpu"))
+
+
+def test_a_failed_local_training_is_a_zero_update_under_client_dp(monkeypatch, tmp_path):
+    from rfl.data.synthetic import generate_synthetic_spd, save_dataset
+    from rfl.experiments.run_federated_experiment import main
+    from rfl.federated.client import FLClient
+    path = tmp_path / "syn.npz"
+    save_dataset(generate_synthetic_spd(n_clients=4, samples_per_client=30, n_channels=6,
+                                        n_classes=2, seed=0), str(path))
+    real = FLClient.train_local
+
+    def failing(self, *a, **kw):
+        if self.client_id == 0:
+            raise torch.linalg.LinAlgError("eigh failed")
+        return real(self, *a, **kw)
+    monkeypatch.setattr(FLClient, "train_local", failing)
+    out = tmp_path / "run"
+    main(["--synthetic-clients", str(path), "--model", "spdnet", "--hidden-dim", "4",
+          "--rounds", "2", "--batch-size", "8", "--learning-rate", "0.05", "--device",
+          "cpu", "--dp-enabled", "--dp-level", "client", "--secure-aggregation",
+          "--dp-target-eps", "8", "--save-dir", str(out)])
+    h = json.loads((out / "fl_results.json").read_text())["round_history"]
+    assert h["dp_lift_failed"] == [0.25, 0.25]
 
 
 def test_federated_run_with_adaptive_clipping(tmp_path):

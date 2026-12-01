@@ -48,6 +48,7 @@ from rfl.federated.aggregation import (
     polar_projection,
 )
 from rfl.federated.client import DATASET_SAMPLING_RATES, FLClient
+from rfl.training.divergence import DIVERGENCE_ERRORS
 from rfl.utils.metrics import macro_f1
 from rfl.utils.schedules import compute_round_lr  # noqa: F401  (re-exported)
 
@@ -97,11 +98,22 @@ class FLServer:
         self.client_dp = (bool(getattr(config, "dp_enabled", False))
                           and getattr(config, "dp_level", "record") == "client")
         self._dp_generator = torch.Generator().manual_seed(int(config.seed) + 7_919)
+        # Adaptive clipping: the noise of the clipping bits, from a generator of its
+        # own, so that runs with a fixed and an adaptive C share the update noise.
+        self._bit_generator = torch.Generator().manual_seed(int(config.seed) + 7_920)
         self._dp_diag: Dict[str, float] = {}
         self._clip_C = float(getattr(config, "dp_clip_C", 1.0))     # adaptive: moves
         if self.client_dp and not float(config.dp_sigma) > 0:
             raise ValueError("client-level DP without noise: calibrate sigma first "
                              "(client_level.setup_client_dp)")
+        if (self.client_dp and getattr(config, "dp_adaptive_clip", False)
+                and not float(config.dp_sigma_bit) > 0):
+            raise ValueError("adaptive clipping without noise on the clipping bits: "
+                             "calibrate first (client_level.setup_client_dp)")
+        # Cross-subject validation subjects (rfl/experiments/cross_subject.py), set by
+        # the runner: with them, the validation metrics are subject_validation's.
+        self.held: List[Any] = []
+        self._failed_training: List[int] = []     # of the current round (client DP)
 
         # Best round for the selection metric, with a copy of its global state.
         self.best_round: Optional[int] = None
@@ -248,10 +260,11 @@ class FLServer:
             agg, self._dp_diag, inside = private_aggregate(
                 get_rule(strategy), self.global_state_dict, client_state_dicts,
                 client_stiefel_matrices, C, noise_std(self.config, k, C),
-                self._dp_generator, fedbn=self.fedbn)
+                self._dp_generator, fedbn=self.fedbn,
+                failed_training=self._failed_training)
             if self.config.dp_adaptive_clip:
                 self._clip_C, share = update_clip(C, inside, k, self.config,
-                                                  self._dp_generator)
+                                                  self._bit_generator)
                 self._dp_diag.update(dp_clip_C=C, dp_inside_share=share)
         else:
             agg = self._aggregate_rule(strategy, client_state_dicts,
@@ -431,6 +444,7 @@ class FLServer:
         checked_losses = []        # non-private clients: a NaN loss there is a divergence
 
         per_client_lr: List[float] = []
+        failed_training: List[int] = []     # client-level DP: positions of failed clients
         for client in participants:
             client_lr = current_lr
             if local_only:
@@ -450,14 +464,25 @@ class FLServer:
                     mode='min' if sel_min else 'max',
                 )
             per_client_lr.append(client_lr)
-            state_dict, metrics = client.train_local(
-                n_epochs=self.config.fl_local_epochs,
-                criterion=criterion,
-                learning_rate=client_lr,
-                is_spdnet=self.is_spdnet,
-                apply_constraints=True,
-                verbose=False,
-            )
+            try:
+                state_dict, metrics = client.train_local(
+                    n_epochs=self.config.fl_local_epochs,
+                    criterion=criterion,
+                    learning_rate=client_lr,
+                    is_spdnet=self.is_spdnet,
+                    apply_constraints=True,
+                    verbose=False,
+                )
+            except DIVERGENCE_ERRORS:
+                # Under client-level DP a client's data must not stop the run: its
+                # update becomes zero (rfl/federated/privacy/client_level.py).
+                if not self.client_dp:
+                    raise
+                failed_training.append(len(client_state_dicts))
+                client.receive_global_model(self.global_state_dict)
+                state_dict = client.upload_state()
+                metrics = {'train_loss': float('nan'), 'train_acc': float('nan'),
+                           'dp_local_steps': 0}
             client_state_dicts.append(state_dict)
             client_sizes.append(float(client.n_samples))
             if self.needs_stiefel:
@@ -487,6 +512,7 @@ class FLServer:
         weights = (client_sizes if self.config.fl_weight_by_samples
                    else [1.0] * len(client_state_dicts))
 
+        self._failed_training = failed_training
         t0 = time.perf_counter()
         aggregated = None if local_only else self.aggregate_updates(
             client_state_dicts, client_stiefel, weights)
@@ -515,6 +541,12 @@ class FLServer:
         global_val_loss = ev['global_val_loss']
         global_test_acc, global_test_f1 = ev['global_test_acc'], ev['global_test_f1']
         global_test_loss = ev['global_test_loss']
+        source_val = {}
+        if self.held and not local_only:
+            # The validation subjects replace the validation trials of the sources.
+            v = self.validate_held(clients)
+            source_val = {'source_val_acc': global_val_acc, 'source_val_loss': global_val_loss}
+            global_val_acc, global_val_f1, global_val_loss = v['acc'], v['f1'], v['loss']
 
         metrics = {
             'round': round_num,
@@ -537,6 +569,7 @@ class FLServer:
             'avg_test_f1': float(np.mean(test_f1s)),
             'std_test_f1': float(np.std(test_f1s)),
             'agg_seconds': agg_seconds,
+            **source_val,
             **diag,
         }
 
@@ -611,6 +644,17 @@ class FLServer:
                 logger.info("  diag   " + "  ".join(f"{k}={v:.4g}" for k, v in sorted(diag.items())))
 
         return metrics
+
+    def validate_held(self, clients: List[FLClient],
+                      state: Optional[Dict[str, torch.Tensor]] = None) -> Dict[str, float]:
+        """Loss, accuracy and F1 on the validation subjects of the model a new subject
+        receives with the global `state` (default: the current one)."""
+        from rfl.experiments.cross_subject import new_subject_model, subject_validation
+        weights = ([float(c.n_samples) for c in clients] if self.config.fl_weight_by_samples
+                   else [1.0] * len(clients))
+        model = new_subject_model(clients, state or self.global_state_dict, weights)
+        return subject_validation(model, self.held, self.config, self.device,
+                                  shared_head=not self.config.fl_local_fc)
 
     def evaluate_clients(self, clients: List[FLClient], criterion: nn.Module,
                          local_only: bool) -> Dict[str, Any]:
@@ -818,9 +862,11 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
     config.train_trials_per_class, IID clients receive the trials that the subject
     clients keep (the same draw, rfl/data/reduction.py:reduce_indices).
 
-    With config.target_subjects (rfl/experiments/loso.py), the split is the same. The
+    With config.target_subjects (rfl/experiments/cross_subject.py), the split is the same. The
     targets are then set apart: they become no client (target_role 'adapt') and their
-    trials are returned as `Target`s, or they are the only clients ('local').
+    trials are returned as `Target`s, or they are the only clients ('local'). The
+    validation subjects (config.val_subjects) become no client either: all their
+    trials are returned as `Held`s.
 
     Args:
         dataset_name: MOABB dataset name (rfl/data/registry.py).
@@ -832,14 +878,14 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
         verbose: print the partition and split sizes.
 
     Returns:
-        (clients, targets): the clients (FLClient, or DPFLClient under DP) with their
-        data loaders, and the Targets (empty without target_subjects or with role
-        'local').
+        (clients, targets, held): the clients (FLClient, or DPFLClient under DP) with
+        their data loaders, the Targets (empty without target_subjects or with role
+        'local') and the Helds (empty without val_subjects).
     """
     from rfl.data.data_utils import resolve_resample, split_indices
     from rfl.data.reduction import (reduce_indices, reduce_pool, reduced_positions,
                                     subject_rng)
-    from rfl.experiments.loso import members, split_targets
+    from rfl.experiments.cross_subject import members, split_held, split_targets
     from rfl.federated.fl_config import create_client_subject_mapping
 
     client_subjects = create_client_subject_mapping(members(all_subjects, config),
@@ -886,8 +932,12 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
               f"val={len(val_idx)} test={len(test_idx)} (matches centralized)")
 
     meta = meta_all.reset_index(drop=True)
-    targets = []
+    targets, held = [], []
     if config.target_subjects and config.target_role == 'adapt':
+        held = split_held(X_all, y_all, meta['subject'].to_numpy(), config)
+        if verbose and held:
+            logger.info("[Validation] subjects "
+                        + ", ".join(f"{h.subject} ({len(h.y)} trials)" for h in held))
         targets = split_targets(X_all, y_all, meta['subject'].to_numpy(), train_idx,
                                 val_idx, test_idx, all_subjects, config)
         if verbose:
@@ -965,7 +1015,7 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
               f"test={sum(len(c.test_loader.dataset) for c in clients)} "
               f"(both match centralized)")
         logger.info(f"{'=' * 70}")
-    return clients, targets
+    return clients, targets, held
 
 
 def create_fl_clients_synthetic(client_splits, config, device,

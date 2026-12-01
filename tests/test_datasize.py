@@ -10,7 +10,7 @@ import torch
 
 from rfl.data import reduction as R
 from rfl.experiments import datasize as DS
-from test_loso import fake_moabb  # noqa: F401  (fixture)
+from test_cross_subject import fake_moabb  # noqa: F401  (fixture)
 
 
 # ----------------------------------------------------------------- reduction
@@ -109,7 +109,7 @@ def test_iid_clients_hold_the_trials_of_the_reduced_subjects(fake_moabb, monkeyp
     def trials(partition, order):
         cfg = FLConfig(model_type="spdnet", fl_client_partition=partition, seed=3,
                        train_trials_per_class=5, calibration_order=order)
-        clients, _ = sv.create_fl_clients_and_targets(
+        clients, _, _ = sv.create_fl_clients_and_targets(
             "BNCI2014_001", [1, 2, 3, 4], 1, cfg, torch.device("cpu"), verbose=False)
         return clients, [sorted(i for c in clients for i in c.splits[j]) for j in range(3)]
     for order in ("random", "chronological"):

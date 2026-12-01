@@ -10,10 +10,10 @@ Some state never leaves the client:
   uploaded state dict, so each client keeps its own head.
 * With `config.fl_bn_per_subject`, the running statistics of the normalisation layers
   are kept per subject of the client (domain-specific batch norm, Kobler et al.,
-  NeurIPS 2022). As there, a training step takes one sub-batch of about B / s trials
-  from each of the s subjects of the client, normalises each sub-batch with the
-  statistics of its subject (and updates them), and makes one optimiser step on the
-  loss of the whole batch. Evaluation uses the statistics of the subject of each trial.
+  NeurIPS 2022). As there, a training step of about B trials takes sub-batches of at
+  least SUB_MIN trials (or B / s for s subjects) from distinct subjects of the client,
+  normalises each sub-batch with the statistics of its subject (and updates them), and
+  makes one optimiser step on the loss of the whole batch (`train_steps`). Evaluation uses the statistics of the subject of each trial.
   The trainable parameters (SPD bias, head) stay per client.
 
 The key sets are computed once, in `set_model`, which also freezes the parameters that
@@ -52,6 +52,9 @@ logger = logging.getLogger(__name__)
 
 # Prefix of the per-subject running statistics in `local_state_dict`.
 SUBJECT_KEY = "@subject/"
+# Smallest sub-batch of one subject in a step with per-subject statistics: a batch-norm
+# mean of two matrices whitens them to Z and Z^-1 (train_steps).
+SUB_MIN = 8
 
 # Native sampling rate (Hz) per dataset, from rfl/data/registry.py.
 DATASET_SAMPLING_RATES = {name: cfg['sampling_rate']
@@ -324,12 +327,13 @@ class FLClient:
         """The steps of one training epoch, each a list of (subject, inputs, labels).
 
         Without per-subject statistics, one part per step: a batch of the shuffled
-        training DataLoader (subject None). With them, one sub-batch per subject of the
-        client (module docstring): each subject's trials are shuffled and cut into runs
-        of b = max(2, round(B / s)) trials, a last run of one trial joining the one
-        before, and step t takes the t-th run of every subject that has one. Each trial
-        is seen once per epoch. A subject with fewer than two training trials is left
-        out (a batch norm needs two matrices).
+        training DataLoader (subject None). With them (module docstring), each
+        subject's trials are shuffled and cut into runs of b trials, a last run of one
+        trial joining the one before, with b = max(min(SUB_MIN, B), round(B / s)) for s
+        subjects. A step takes one run from each of D = max(1, round(B / b)) distinct
+        subjects, drawn at random among those with runs left, so a step holds about B
+        trials and each trial is seen once per epoch. A subject with fewer than two
+        training trials is left out (a batch norm needs two matrices).
         """
         if not self.per_subject:
             for x, y in self.train_loader:
@@ -337,7 +341,9 @@ class FLClient:
             return
         from torch.utils.data import default_collate
         subs = [s for s, d in self._subject_data.items() if len(d['train']) >= 2]
-        b = max(2, round(int(self.config.batch_size) / max(1, len(subs))))
+        B = int(self.config.batch_size)
+        b = max(min(SUB_MIN, B), round(B / max(1, len(subs))))
+        D = max(1, round(B / b))
         runs = {}
         for s in subs:
             order = torch.randperm(len(self._subject_data[s]['train'])).tolist()
@@ -345,14 +351,18 @@ class FLClient:
             if len(cut) > 1 and len(cut[-1]) < 2:
                 cut[-2] += cut.pop()
             runs[s] = cut
-        for t in range(max((len(r) for r in runs.values()), default=0)):
-            step = []
-            for s in subs:
-                if t < len(runs[s]):
+        while True:
+            left = [s for s in subs if runs[s]]
+            if not left:
+                return
+            left = [left[i] for i in torch.randperm(len(left)).tolist()]
+            for i in range(0, len(left), D):
+                step = []
+                for s in left[i:i + D]:
                     ds = self._subject_data[s]['train']
-                    x, y = default_collate([ds[i] for i in runs[s][t]])
+                    x, y = default_collate([ds[j] for j in runs[s].pop(0)])
                     step.append((s, x, y))
-            yield step
+                yield step
 
     def recalibrate_subjects(self, device) -> None:
         """Exact running statistics of each subject on its own training trials

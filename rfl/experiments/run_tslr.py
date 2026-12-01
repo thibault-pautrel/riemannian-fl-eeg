@@ -12,13 +12,15 @@ with every federated arm of the same seed. Two modes:
              vectors of all clients. A non-federated transfer reference: the data are
              pooled.
 
-    loso     the inter-subject protocol (rfl/experiments/loso.py, --target-subjects):
-             the pooled model of the source subjects, then each target re-centred on
-             its own trials and scored as the pooled model, the pooled model refitted
-             with its N trials, and a model of its N trials alone (target_metrics).
+    xsubj    the cross-subject protocol (rfl/experiments/cross_subject.py,
+             --target-subjects): the pooled model of the source subjects, then each
+             target re-centred on its own trials and scored as the pooled model, the
+             pooled model refitted with its N trials, and a model of its N trials alone
+             (target_metrics).
 
 The inverse regularisation C is chosen on the validation accuracy of the reduced clients
-(all clients without reduction), from --C-grid, and reported in fl_results.json in the
+(all clients without reduction), or of the validation subjects (--val-subjects, each
+re-centred on its own trials), from --C-grid, and reported in fl_results.json in the
 format of the federated runner (rfl/analysis/results.py reads it; model 'tslr', scope
 'local' or 'pooled').
 
@@ -61,12 +63,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     g.add_argument("--cov-shrinkage", type=float, default=0.0)
     g.add_argument("--cov-regularization", type=float, default=0.0)
     add_reduction_args(p)
-    from rfl.experiments.loso import add_target_args
+    from rfl.experiments.cross_subject import add_target_args
     add_target_args(p, roles=False)
     g = p.add_argument_group("baseline")
-    g.add_argument("--mode", default="local", choices=["local", "pooled", "loso"],
-                   help="'loso' needs --target-subjects and --target-ns.")
-    from rfl.experiments.loso import C_GRID
+    g.add_argument("--mode", default="local", choices=["local", "pooled", "xsubj"],
+                   help="'xsubj' needs --target-subjects and --target-ns.")
+    from rfl.experiments.cross_subject import C_GRID
     g.add_argument("--C-grid", default=",".join(f"{c:g}" for c in C_GRID),
                    help="Inverse regularisations tried; the best on validation is kept.")
     g.add_argument("--seed", type=int, default=42,
@@ -172,15 +174,15 @@ def _parse(argv=None):
         validate(args)
     except ValueError as e:
         p.error(str(e))
-    if (args.mode == "loso") != bool(args.target_subjects):
-        p.error("--mode loso and --target-subjects go together")
-    if args.mode == "loso" and not args.target_ns:
-        p.error("--mode loso needs --target-ns")
-    if args.mode == "loso" and args.train_trials_per_class:
-        p.error("--mode loso draws the N trials of the targets from --target-ns: "
+    if (args.mode == "xsubj") != bool(args.target_subjects):
+        p.error("--mode xsubj and --target-subjects go together")
+    if args.mode == "xsubj" and not args.target_ns:
+        p.error("--mode xsubj needs --target-ns")
+    if args.mode == "xsubj" and args.train_trials_per_class:
+        p.error("--mode xsubj draws the N trials of the targets from --target-ns: "
                 "--train-trials-per-class would reduce the sources")
-    if args.mode == "loso" and args.synthetic_clients:
-        p.error("--mode loso needs a real dataset (--dataset)")
+    if args.mode == "xsubj" and args.synthetic_clients:
+        p.error("--mode xsubj needs a real dataset (--dataset)")
     return p, args, C_grid
 
 
@@ -194,7 +196,7 @@ def main(argv=None) -> Dict[str, Any]:
     os.makedirs(args.save_dir, exist_ok=True)
 
     from rfl.data.reduction import reduction_config
-    from rfl.experiments.loso import target_config
+    from rfl.experiments.cross_subject import target_config
     from rfl.federated.fl_config import FLConfig
     from rfl.federated.server import create_fl_clients_and_targets, create_fl_clients_synthetic
     import torch
@@ -214,24 +216,30 @@ def main(argv=None) -> Dict[str, Any]:
         seed=args.seed, data_split_seed=args.seed, **reduction_config(args),
         **target_config(args))
     device = torch.device("cpu")
-    targets = []
+    targets, held = [], []
     if is_syn:
         from rfl.data.synthetic import load_clients
         clients = create_fl_clients_synthetic(load_clients(args.synthetic_clients),
                                               config, device, verbose=False)
     else:
-        clients, targets = create_fl_clients_and_targets(args.dataset, args.subjects, 1,
-                                                         config, device, verbose=True)
+        clients, targets, held = create_fl_clients_and_targets(
+            args.dataset, args.subjects, 1, config, device, verbose=True)
     data = [_client_arrays(c) for c in clients]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         feats = tangent_features(data)
         reduced = [c.client_id for c in clients if c.reduced] or list(range(len(clients)))
         tried = {}
-        fit_mode = "pooled" if args.mode == "loso" else args.mode
+        fit_mode = "pooled" if args.mode == "xsubj" else args.mode
+        X_src = np.concatenate([f["train"][0] for f in feats]) if held else None
+        y_src = np.concatenate([f["train"][1] for f in feats]) if held else None
         for C in C_grid:
             scores = fit_and_score(feats, fit_mode, C)
-            tried[C] = (float(np.nanmean([scores[i]["val"] for i in reduced])), scores)
+            if held:                    # the validation subjects choose C
+                from rfl.experiments.cross_subject import tslr_validation
+                tried[C] = (tslr_validation(X_src, y_src, C, held, config), scores)
+            else:
+                tried[C] = (float(np.nanmean([scores[i]["val"] for i in reduced])), scores)
     scored = [c for c in C_grid if np.isfinite(tried[c][0])]
     if scored:
         best, rule = max(scored, key=lambda c: (tried[c][0], -C_grid.index(c))), "best val"
@@ -243,8 +251,8 @@ def main(argv=None) -> Dict[str, Any]:
               "is fixed instead of chosen")
     final = _metrics(feats, tried[best][1])
     target_metrics = None
-    if args.mode == "loso":
-        from rfl.experiments.loso import tslr_targets
+    if args.mode == "xsubj":
+        from rfl.experiments.cross_subject import tslr_targets
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             target_metrics = tslr_targets(

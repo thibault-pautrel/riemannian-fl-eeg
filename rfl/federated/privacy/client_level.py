@@ -48,18 +48,21 @@ could face, N <= T: the budget records that bound too (eps_any_schedule), the co
 of the record-level accountant. No amplification by client sampling is claimed: the
 server draws and sees the participants.
 
-Adaptive clipping (`FLConfig.dp_adaptive_clip`, Andrew et al., NeurIPS 2021). C follows
-a target quantile gamma of the update norms. In round t each participant also releases
-the bit b_i = 1[||lift_i|| <= C_t], with Gaussian noise (std sigma_b, or sigma_b / sqrt(k)
-under secure aggregation, as for the update). The server forms the noisy share
-b~ = (sum_i b_i + noise) / k and sets C_{t+1} = C_t exp(-eta (b~ - gamma)): C shrinks when
-more than a share gamma of the updates fit in the ball. C_t is a post-processing of the
-noisy bits. Per round of a client: the update is (2/sigma)-GDP and the bit (sensitivity 1
+Adaptive clipping (`FLConfig.dp_adaptive_clip`, Andrew et al., NeurIPS 2021), with
+secure aggregation only. C follows a target quantile gamma of the update norms. In round
+t each participant also releases the bit b_i = 1[||lift_i|| <= C_t] (0 for an undefined
+update), noised with std sigma_b / sqrt(k) under secure aggregation. The server forms the
+noisy share b~ = (sum_i b_i + noise) / k and sets
+C_{t+1} = C_t exp(-eta (b~ - gamma)) within [C_0 / 100, 100 C_0]: C shrinks when more
+than a share gamma of the updates fit in the ball. C_t is a post-processing of the noisy
+bits. Per round of a client: the update is (2/sigma)-GDP and the bit (sensitivity 1
 under substitution) (1/sigma_b)-GDP, so the round is mu_r-GDP with
 mu_r^2 = 4/sigma^2 + 1/sigma_b^2. A share rho of mu_r^2 (`dp_clip_budget`) goes to the
-bit: sigma = 2 / (sqrt(1 - rho) mu_r), sigma_b = 1 / (sqrt(rho) mu_r). The noise on the
-share b~ has std sigma_b / k with secure aggregation and sigma_b / sqrt(k) without: with
-a few tens of clients only the first keeps C stable (budget: bit_noise_std).
+bit: sigma = 2 / (sqrt(1 - rho) mu_r), sigma_b = 1 / (sqrt(rho) mu_r). The share b~ has
+noise std sigma_b / k (budget: bit_noise_std). C stays near its target when
+eta * bit_noise_std is below about 0.15 (simulation, defaults eta 0.1, rho 0.2): with
+50 clients from eps = 2, with 100 clients from eps = 1 (T = 300, delta = 1e-5). Below,
+C is a random walk and a fixed C is better; setup_client_dp warns.
 
 Simulation, not deployment. The noise comes from a generator seeded by the run seed,
 which the result file records: anyone with the file can replay it. A deployment needs a
@@ -83,7 +86,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -179,13 +182,19 @@ def setup_client_dp(config: Any, n_clients: int, verbose: bool = True) -> Dict[s
     eps_any = epsilon_of_mu(mu_r * math.sqrt(int(config.fl_rounds)),
                             float(config.dp_target_delta))
     k = max(1, math.ceil(n_clients * float(config.fl_client_fraction)))
+    bit_noise = sigma_bit / k if sigma_bit else None       # secure aggregation only
+    if bit_noise and float(config.dp_clip_lr) * bit_noise > 0.15:
+        logger.warning(f"[DP] adaptive clipping: the share of updates inside the ball has "
+                       f"noise std {bit_noise:.3g}, so C follows a random walk "
+                       f"(dp_clip_lr x std = {float(config.dp_clip_lr) * bit_noise:.2g} > "
+                       "0.15). A fixed C is better here (client_level docstring).")
     budget = {
         "dp_enabled": True, "level": "client",
         "secure_aggregation": bool(config.dp_secure_aggregation),
         "C": float(config.dp_clip_C), "sigma": sigma, "mu_round": mu_r,
-        "adaptive_clip": adaptive, "sigma_bit": sigma_bit,
-        "bit_noise_std": (sigma_bit / (k if config.dp_secure_aggregation
-                                       else math.sqrt(k))) if sigma_bit else None,
+        "adaptive_clip": adaptive, "sigma_bit": sigma_bit, "bit_noise_std": bit_noise,
+        "clip_quantile": float(config.dp_clip_quantile) if adaptive else None,
+        "clip_lr": float(config.dp_clip_lr) if adaptive else None,
         "mu": mu, "n_clients": int(n_clients), "client_fraction":
             float(config.fl_client_fraction), "T": int(config.fl_rounds),
         "rounds_per_client_max": n_max,
@@ -206,7 +215,9 @@ def setup_client_dp(config: Any, n_clients: int, verbose: bool = True) -> Dict[s
         logger.info(f"[DP] client level: C={budget['C']:.4g} sigma={sigma:.4g} "
                     f"(noise multiplier), N_max={n_max} rounds -> mu={mu:.4g}, "
                     f"(eps={eps:.4g}, delta={config.dp_target_delta:.0e})"
-                    + (", secure aggregation" if config.dp_secure_aggregation else ""))
+                    + (", secure aggregation" if config.dp_secure_aggregation else "")
+                    + (f", adaptive C: sigma_bit={sigma_bit:.4g}, noise of the share "
+                       f"{bit_noise:.3g}" if adaptive else ""))
     return budget
 
 
@@ -217,7 +228,8 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
                       client_state_dicts: List[Dict[str, torch.Tensor]],
                       client_stiefel: Optional[List[Dict[str, torch.Tensor]]],
                       C: float, noise_std: float, generator: torch.Generator,
-                      fedbn: bool = True) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
+                      fedbn: bool = True, failed_training: Sequence[int] = ()
+                      ) -> Tuple[Dict[str, torch.Tensor], Dict[str, float], int]:
     """The private round of the module docstring.
 
     Args:
@@ -229,6 +241,8 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
         noise_std: std s of the noise each client adds.
         generator: torch generator of the noise (CPU).
         fedbn: the normalisation keys stay on the clients.
+        failed_training: positions of the clients whose local training failed: their
+            update is undefined, so zero (FLServer.run_round).
 
     Returns:
         (aggregated state dict, diagnostics, number of updates inside the ball). The
@@ -275,9 +289,10 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
 
     k_clients = len(client_state_dicts)
     total = {k: torch.zeros_like(base[k]) for k in keys}
-    norms, failed = [], 0
+    norms, failed, ok = [], 0, []
     for i in range(k_clients):
-        v = lifted(i)
+        v = None if i in failed_training else lifted(i)
+        ok.append(v is not None)
         if v is None:                    # the zero update (module docstring)
             failed += 1
             norms.append(0.0)
@@ -303,7 +318,12 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
     diag = {"dp_clip_frac": float(np.mean([n > C for n in norms])),
             "dp_update_norm": float(np.median(norms)),
             "dp_lift_failed": failed / k_clients}
-    return agg, diag, int(sum(n <= C for n in norms))
+    # An undefined update is outside the ball for adaptive clipping (b = 0): many
+    # failures then raise C instead of lowering it.
+    return agg, diag, int(sum(n <= C for n, v in zip(norms, ok) if v))
+
+
+CLIP_RANGE = math.log(100.0)        # adaptive C stays within 100 times C_0
 
 
 def update_clip(C: float, n_inside: int, k: int, config: Any,
@@ -314,7 +334,11 @@ def update_clip(C: float, n_inside: int, k: int, config: Any,
     s_sum = s if config.dp_secure_aggregation else s * math.sqrt(k)   # noise of the sum
     noise = float(torch.randn((), generator=generator, dtype=torch.float64)) * s_sum
     share = (n_inside + noise) / k
-    return C * math.exp(-float(config.dp_clip_lr) * (share - float(config.dp_clip_quantile))), share
+    # In log space, within [C_0 / 100, 100 C_0] (post-processing: no privacy cost).
+    log_c0 = math.log(float(config.dp_clip_C))
+    log_c = math.log(C) - float(config.dp_clip_lr) * (share - float(config.dp_clip_quantile))
+    return math.exp(min(max(log_c, log_c0 - CLIP_RANGE), log_c0 + CLIP_RANGE)), share
+
 
 
 def noise_std(config: Any, n_participants: int, C: Optional[float] = None) -> float:

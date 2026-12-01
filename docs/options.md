@@ -15,7 +15,7 @@
 | `--no-fedbn` | share the normalisation layers (default: kept on each client, FedBN) |
 | `--client-partition iid` | trials dealt at random to the clients instead of one subject per client |
 | `--subjects-per-client k` | clients of at most k consecutive subjects, sizes differing by at most one (96 subjects by 5: 16 clients of 5 and 4 of 4; versions before the cross-subject branch left a last client of 1) |
-| `--bn-per-subject` | with k > 1 and FedBN: running statistics per subject, one sub-batch per subject at each step |
+| `--bn-per-subject` | with k > 1 and FedBN: running statistics per subject, sub-batches of distinct subjects at each step |
 
 ## Aggregation rules (SPDNet)
 
@@ -56,9 +56,10 @@ with `--client-sizes K`) and "inbn_all" (the centralised runner, IID clients).
 
 With clients of several subjects, `--bn-per-subject` keeps the running statistics of
 every batch norm per subject (domain-specific batch norm, Kobler et al., NeurIPS 2022).
-As there, a step takes one sub-batch of about B / s trials from each of the s subjects
-of the client, normalises each with the statistics of its subject, and makes one
-optimiser step on their joint loss. Evaluation uses the statistics of the subject of
+As there, a step of about B trials takes sub-batches of max(min(8, B), B / s) trials
+from distinct subjects of the client (s subjects), normalises each with the statistics
+of its subject, and makes one optimiser step on their joint loss: a batch-norm mean of
+two matrices would whiten them to Z and Z^-1. Evaluation uses the statistics of the subject of
 each trial. The SPD biases and the head stay per client. `client_states.pt` saves the
 statistics of each subject under `@subject/<s>/<key>` (restored by
 `FLClient.load_local_state`). It needs FedBN, subject clients and federated training.
@@ -101,17 +102,20 @@ budget gives the worst case over every schedule, N = T). Adjacency: substitution
 client's whole dataset (sensitivity 2C). Local layers (FedBN, input batch norm,
 statistics per subject, a FedPer head) never leave the client and are not noised.
 Client weights must be uniform. A client whose update is not defined (RetAvg or PseAvg
-outside the domain of the inverse map) or not finite sends the zero update
-(`dp_lift_failed`), and a diverged client no longer stops the run.
+outside the domain of the inverse map), not finite, or whose local training failed sends
+the zero update (`dp_lift_failed`): one client's data never stops the run.
 
-`--dp-adaptive-clip` lets C follow a quantile of the update norms (Andrew et al.,
-NeurIPS 2021): C starts at `--dp-clip-C`, each participant also sends the noised bit
-"my update fits in the ball", and C is multiplied by exp(-eta (share - gamma)) with eta
-`--dp-clip-lr` (0.2) and gamma `--dp-clip-quantile` (0.5). The bits cost a share
-`--dp-clip-budget` (0.1) of the per-round privacy, accounted exactly with the updates
-(mu_r^2 = 4 / sigma^2 + 1 / sigma_bit^2). The budget records `bit_noise_std`, the noise of
-the share: it is small only with secure aggregation and enough clients per round. The
-round history records `dp_clip_C` and the noisy share `dp_inside_share`.
+`--dp-adaptive-clip` (with `--secure-aggregation`) lets C follow a quantile of the
+update norms (Andrew et al., NeurIPS 2021): C starts at `--dp-clip-C`, each participant
+also sends the noised bit "my update fits in the ball", and C is multiplied by
+exp(-eta (share - gamma)) with eta `--dp-clip-lr` (0.1) and gamma `--dp-clip-quantile`
+(0.5), within [C_0 / 100, 100 C_0]. The bits cost a share `--dp-clip-budget` (0.2) of
+the per-round privacy, accounted exactly with the updates
+(mu_r^2 = 4 / sigma^2 + 1 / sigma_bit^2). The budget records `bit_noise_std`, the noise
+std of the share (sigma_bit / k). C stays near its target when eta x `bit_noise_std` is
+below about 0.15: with T = 300 and delta = 1e-5, from eps = 2 with 50 clients per round
+and from eps = 1 with 100. Below, the run warns and a fixed C is better. The round
+history records `dp_clip_C` and the noisy share `dp_inside_share`.
 
 What stays outside the guarantee. The validation and test records of a client belong
 to the protected unit: when they drive the plateau schedule, early stopping or the
@@ -122,7 +126,7 @@ diagnostics `dp_clip_frac` and `dp_update_norm` (raw update norms) are for the
 experimenter only. The simulation is not a deployment: the noise comes from a generator
 seeded by the run seed, and `--secure-aggregation` is idealised (continuous noise, no
 dropout, no collusion). In the result tables, client-level runs have the accounting
-`client` or `client-secagg`.
+`client` or `client-secagg`, with the suffix `-adaptive` under adaptive clipping.
 
 ## Data quantity
 
@@ -134,48 +138,56 @@ dropout, no collusion). In the result tables, client-level runs have the account
 
 Results then add `reduced_test_acc`, the mean accuracy of the reduced subjects.
 
-## Inter-subject protocol
+## Cross-subject protocol
 
-Every subject is a target once: BNCI2014_001 and Weibo2014 leave one subject out,
-PhysionetMI, Cho2017 and Liu2024 one of 10 groups (`python -m rfl.experiments.loso folds --dataset <name>`).
-The split is that of the within-subject runs, then the targets are set apart. A target
-keeps its training and validation trials as a calibration pool, and its test trials as
-a test set common to every arm and every N. Its N labeled trials per class are those
-of the data-quantity study at the same seed (nested in N).
+Does a model trained on some subjects generalise to a subject that training never saw?
+`rfl/experiments/cross_subject.py` holds the protocol, `mi_xsubj` its plans.
+
+- Folds. Every subject is a target once, in min(10, n) folds of consecutive subjects:
+  leave one subject out for BNCI2014_001 and Weibo2014, one of 10 groups for
+  PhysionetMI, Cho2017 and Liu2024
+  (`python -m rfl.experiments.cross_subject folds --dataset <name>`).
+- Validation subjects. In fold k, the targets of fold k + 1 are held out of the
+  sources. Every epoch or round, the model a new subject would receive is scored on all
+  their trials without labels: batch-norm statistics recomputed on each subject, then
+  the shared head, or a linear probe on half of the subject's trials for a model
+  without shared head (FedPer). The mean over these subjects replaces the validation of
+  the sources: it drives the schedule, early stopping, the reported round and every
+  hyperparameter choice. TS+LR chooses its C on them too.
+- Nested tuning. Every fold is calibrated and tuned on its own validation subjects, and
+  its ReEig floors leave out its targets and validation subjects. No choice of a fold
+  depends on its targets.
+- Targets. The split is that of the within-subject runs, then the targets are set
+  apart. A target keeps its training and validation trials as a calibration pool, and
+  its test trials as a test set common to every arm and every N. Its N labeled trials
+  per class are those of the data-quantity study at the same seed (nested in N).
 
 | Option | Effect |
 |---|---|
 | `--target-subjects S ...` | the targets: no client, no training, no validation, no selection |
+| `--val-subjects V ...` | the validation subjects: no client, no training, they drive every selection |
 | `--target-ns 0 5 10 20` | after training, adapt the reported model to each target, for each N |
 | `--target-role local` | the targets are the only clients (local from scratch, with `--local-only --train-trials-per-class N`) |
 | `--target-group-size k` | the targets form new clients of about k consecutive subjects: the adaptation adds the statistics of the whole new client (`client`) |
 
-The adaptation (`rfl/experiments/loso.py`) crosses the batch-norm statistics of the
-target (`none`: those of the sources, combined across clients with FedBN; `pool`:
-recomputed on the unlabeled pool; `labeled`: on the N labeled trials) with the head
-(`shared`: as trained; `shared_ft`: logistic regression on the frozen trunk, penalised
-towards the shared head; `local`: the same towards 0). C is chosen by cross-validation
-on the N trials. The results go to `target_metrics` in the result file, one record per
-target, N, statistics and head. `run_tslr --mode loso` gives the TS+LR references.
+The adaptation crosses the batch-norm statistics of the target (`none`: those of the
+sources, combined across clients with FedBN; `pool`: recomputed on the unlabeled pool;
+`client`: on the pools of its new client; `labeled`: on the N labeled trials) with the
+head (`shared`: as trained; `shared_ft`: logistic regression on the frozen trunk,
+penalised towards the shared head; `local`: the same towards 0). C is chosen by
+cross-validation on the N trials. The results go to `target_metrics` in the result
+file, one record per target, N, statistics and head. `run_tslr --mode xsubj` gives the
+TS+LR references.
 
-The plans `mi_loso_calib`, `mi_loso`, `mi_loso_eegnet_calib`, `mi_loso_eegnet` and
-`mi_loso_tslr` (`mi_loso_study` runs them all) compute ReEig floors, calibrate and
-tune every fold on its sources only. `python -m rfl.analysis.paper <dataset>` then adds
-the section "Inter-subject".
-
-`--target-group-size k` (with `--target-role adapt`) groups the targets into new clients
-of about k consecutive subjects: the adaptation then also recomputes the batch-norm
-statistics on the unlabeled trials of the whole new client (`client`).
-
-The plans `mi_xsubj_calib`, `mi_xsubj` and `mi_xsubj_tslr` (PhysionetMI, Cho2017,
-Liu2024) train on source clients of 1 or 5 subjects, with or without the input batch
-norm, with statistics per client or per subject, and adapt to new clients of about 5
-subjects. References: the centralised SPDNet, the pooled sources with statistics per
-subject, each target alone, and TS+LR with re-centring. Their fold floors live in
-`$RFL_RESULTS/reeig_floors/xsubj/`, apart from those of `mi_loso`.
-`RFL_XSUBJ_TUNE=first` (default) tunes on fold 0 and runs every fold with these values,
-`fold` tunes every fold. `RFL_XSUBJ_K`, `RFL_XSUBJ_INPUT` and `RFL_XSUBJ_HEADS` select a
-subset. `python -m rfl.analysis.xsubj` writes the tables and the paired tests.
+The plans: `mi_xsubj_calib` (ReEig floors per fold, calibration of the SPDNet with and
+without input batch norm), `mi_xsubj` (SPDNet arms: centralised, pooled with statistics
+per subject, federated with clients of 1 or 5 subjects, shared or FedPer head, FedBN or
+shared batch norm, statistics per client or per subject, each target alone),
+`mi_xsubj_eegnet_calib` and `mi_xsubj_eegnet` (EEGNet, one subject per client), and
+`mi_xsubj_tslr`. Submitting `mi_xsubj` runs the three chains in one DAG. Clients of 5
+subjects from 30 subjects on. `RFL_XSUBJ_K`, `RFL_XSUBJ_INPUT` and `RFL_XSUBJ_HEADS`
+select a subset. `python -m rfl.analysis.xsubj <dataset>` (or `rfl.analysis.paper
+<dataset> --xsubj`) writes the tables, the figure and the paired tests.
 
 ## Data
 

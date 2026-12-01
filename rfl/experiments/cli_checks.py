@@ -101,9 +101,9 @@ RULES: List[Rule] = [
     (("fedbn",), _bn_layer,
      "needs a normalisation layer: --use-batch-norm (SPDNet) or "
      "--eegnet-norm-type batch (EEGNet)"),
-    (("target_role", "target_ns"), lambda a: bool(a.target_subjects),
+    (("target_role", "target_ns", "val_subjects"), lambda a: bool(a.target_subjects),
      "only acts with --target-subjects"),
-    (("target_ns",), lambda a: getattr(a, "target_role", "adapt") == "adapt",
+    (("target_ns", "val_subjects"), lambda a: getattr(a, "target_role", "adapt") == "adapt",
      "only acts with --target-role adapt"),
 ]
 
@@ -255,7 +255,7 @@ FIELD_FLAGS = {
     "dp_adaptive_clip": "--dp-adaptive-clip", "dp_clip_quantile": "--dp-clip-quantile",
     "dp_clip_lr": "--dp-clip-lr", "dp_clip_budget": "--dp-clip-budget",
     "fl_weight_by_samples": "--weight-by-samples",
-    "target_group_size": "--target-group-size",
+    "target_group_size": "--target-group-size", "val_subjects": "--val-subjects",
     "fl_local_epochs": "--local-epochs", "freeze_trunk": "--freeze-trunk",
     "report_rule": "--report", "early_stop_patience": "--early-stop-patience",
     "early_stopping_patience": "--early-stopping-patience",

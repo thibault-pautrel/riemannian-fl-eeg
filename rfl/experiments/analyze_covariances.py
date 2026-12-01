@@ -684,7 +684,7 @@ def main(argv=None):
                         "value the calibration of the paper's floors ran with.")
     p.add_argument("--exclude-subjects", type=int, nargs="+", default=[],
                    help="Subjects left out, before --max-subjects (the targets of an "
-                        "inter-subject fold, rfl/experiments/loso.py).")
+                        "cross-subject fold, rfl/experiments/cross_subject.py).")
     p.add_argument("--max-samples", type=int, default=2000,
                    help="Cap on the covariance matrices analysed per dataset, shared "
                         "equally between the subjects (random subsample).")

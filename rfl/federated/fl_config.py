@@ -178,8 +178,9 @@ class FLConfig(ExperimentConfig):
     #             is plain. Each participant lifts its update to the vector space of the
     #             rule at the global point, clips its norm to C and adds Gaussian noise
     #             before sending it. Substitution of a whole client: sensitivity 2C, a
-    #             round is (2/sigma)-GDP and the run sqrt(N)(2/sigma)-GDP for a client
-    #             that takes part in N rounds.
+    #             round is mu_r-GDP (2/sigma, plus the clipping bit with adaptive
+    #             clipping) and the run sqrt(N) mu_r-GDP for a client that takes part in
+    #             N rounds.
     dp_level: Literal['record', 'client'] = 'record'
     # Client level only. False: each client adds N(0, (sigma C)^2) to its update, so
     # every upload is private against the server. True: secure aggregation, the server
@@ -192,22 +193,24 @@ class FLConfig(ExperimentConfig):
     dp_target_delta: float = 1e-5
 
     # Clip constant C, fixed a priori for the whole run (C = 1 in the DP-RFedProj
-    # paper). It uses no data, so it costs no privacy.
+    # paper): it uses no data, so it costs no privacy. With adaptive clipping, the C of
+    # the first round.
     dp_clip_C: float = 1.0
 
     # Noise std added to the averaged clipped gradient (record level), or noise
     # multiplier of the updates (client level). Written by orchestration.setup_dp or
     # client_level.setup_client_dp after calibration. 0 means no noise. Not a user setting.
     dp_sigma: float = 0.0
-    # Client level, adaptive clipping (Andrew et al., 2021): C starts at dp_clip_C and
-    # follows the dp_clip_quantile of the update norms, by the geometric update of rate
-    # dp_clip_lr on the noisy share of updates inside the ball. A share dp_clip_budget of
-    # the per-round privacy (mu_r^2) goes to that share. dp_sigma_bit, the noise of the
-    # clipping bits, is written by setup_client_dp (not a user setting).
+    # Client level with secure aggregation, adaptive clipping (Andrew et al., 2021): C
+    # starts at dp_clip_C and follows the dp_clip_quantile of the update norms, by the
+    # geometric update of rate dp_clip_lr on the noisy share of updates inside the ball,
+    # within [dp_clip_C / 100, 100 dp_clip_C]. A share dp_clip_budget of the per-round
+    # privacy (mu_r^2) goes to that share. dp_sigma_bit, the noise of the clipping bits,
+    # is written by setup_client_dp (not a user setting).
     dp_adaptive_clip: bool = False
     dp_clip_quantile: float = 0.5
-    dp_clip_lr: float = 0.2
-    dp_clip_budget: float = 0.1
+    dp_clip_lr: float = 0.1
+    dp_clip_budget: float = 0.2
     dp_sigma_bit: float = 0.0
 
     # Lattice spacing of the privacy-loss distribution for the FFT composition. The
@@ -339,6 +342,8 @@ class FLConfig(ExperimentConfig):
 
         # Differential privacy.
         if not self.dp_enabled:
+            if self.dp_adaptive_clip:
+                raise ValueError("dp_adaptive_clip acts with dp_enabled")
             return
 
         if not 0.0 < self.dp_target_delta < 1.0:
@@ -356,12 +361,15 @@ class FLConfig(ExperimentConfig):
             raise ValueError(f"dp_level must be 'record' or 'client', got {self.dp_level!r}")
         if self.dp_secure_aggregation and self.dp_level != "client":
             raise ValueError("dp_secure_aggregation acts with dp_level='client'")
-        if self.dp_adaptive_clip and self.dp_level != "client":
-            raise ValueError("dp_adaptive_clip acts with dp_level='client'")
-        if not (0.0 < self.dp_clip_quantile < 1.0 and self.dp_clip_lr > 0
-                and 0.0 < self.dp_clip_budget < 1.0):
-            raise ValueError("adaptive clipping needs dp_clip_quantile and dp_clip_budget "
-                             "in (0, 1) and dp_clip_lr > 0")
+        if self.dp_adaptive_clip:
+            if not (self.dp_level == "client" and self.dp_secure_aggregation):
+                raise ValueError("dp_adaptive_clip needs dp_level='client' and secure "
+                                 "aggregation: without it the noise of the share of "
+                                 "clipped updates is sqrt(k) times larger and C drifts")
+            if not (0.0 < self.dp_clip_quantile < 1.0 and 0.0 < self.dp_clip_lr <= 1.0
+                    and 0.0 < self.dp_clip_budget < 1.0):
+                raise ValueError("adaptive clipping needs dp_clip_quantile and "
+                                 "dp_clip_budget in (0, 1) and dp_clip_lr in (0, 1]")
 
         # The validation records are outside the guarantee. Warn when they drive a
         # choice that the released model depends on.
@@ -505,9 +513,9 @@ class FLConfig(ExperimentConfig):
         """Return an 8-character MD5 hash of the configuration.
 
         Runtime fields are excluded: `experiment_dir`, `run_name`, `save_root`,
-        `config_hash` and `dp_sigma`. `dp_sigma` is written by `setup_dp` after
-        construction, and every input of that calibration (C, B, eps, delta, T, tau, h)
-        is hashed already.
+        `config_hash`, `dp_sigma` and `dp_sigma_bit`. The last two are written by the
+        calibration (setup_dp, setup_client_dp) after construction, and every input of
+        that calibration is hashed already.
         """
         config_dict = self.to_dict()
         for key in ('experiment_dir', 'run_name', 'save_root', 'config_hash', 'dp_sigma',

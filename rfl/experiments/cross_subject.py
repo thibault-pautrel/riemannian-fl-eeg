@@ -1,8 +1,12 @@
-"""Inter-subject protocol: a model trained on source subjects, adapted to new subjects.
+"""Cross-subject protocol: a model trained on source subjects, adapted to new subjects.
 
-Folds. Each subject is a target once. BNCI2014_001 and Weibo2014 leave one subject out
-(9 and 10 folds), PhysionetMI, Cho2017 and Liu2024 leave out one of 10 groups of
-consecutive subjects (`folds`). A run of a fold gets the targets with --target-subjects.
+Folds. Each subject is a target once, in min(10, n) folds of consecutive subjects
+(`folds`): leave one subject out for BNCI2014_001 and Weibo2014 (9 and 10 subjects),
+leave one of 10 groups out for PhysionetMI, Cho2017 and Liu2024. A run of a fold gets
+its targets with --target-subjects and its validation subjects with --val-subjects
+(`fold_args`). Hyperparameters are chosen per fold on its validation subjects (nested
+cross-validation, rfl/experiments/plans/mi_xsubj_calib.py), so that no choice of a fold
+depends on its targets.
 
 Split. The trials of every subject are split as in the within-subject protocol (the
 global stratified split of the run seed, rfl/data/data_utils.py:split_indices), then
@@ -16,6 +20,17 @@ From the pool, N labeled trials per class are drawn as in the data-quantity stud
 (rfl/data/reduction.py:reduce_pool, generator of the subject's position and the run
 seed): nested in N, and the same trials as the datasize runs of the same seed. The
 targets never enter training, validation, early stopping or model selection.
+
+Validation (`subject_validation`, --val-subjects). In each fold, the targets of the
+next fold (`validation_subjects`) are held out of the sources: they never train either.
+Every epoch or round, the model a new subject would receive (`new_subject_model`) is
+scored on all their trials as at deployment without labels: batch-norm statistics
+recomputed on the subject's trials, then the shared head, or, for a model without
+shared head (FedPer), a linear probe (a head fitted with C = PROBE_C on a stratified half
+of the subject's trials, scored on the other half). Loss, accuracy and F1 are averaged
+over these subjects and replace the validation metrics of the sources: they drive the
+schedule, early stopping, the reported epoch or round, and the selection of the
+hyperparameters. The sources keep their validation trials, unused for selection.
 
 Adaptation (`evaluate_targets`), after training, in the job that trained the model.
 The model given to a new subject (`new_subject_model`) is the reported model. Its
@@ -41,15 +56,17 @@ C_GRID by stratified cross-validation on the N labeled trials (accuracy, then lo
 then the smaller C). The trunk stays frozen. The records go to `target_metrics` of the
 result file: one per target, N, stats and head, with the accuracy on the target's test.
 
-TS+LR (`tslr_targets`, rfl/experiments/run_tslr.py --mode loso). Each source is
+TS+LR (`tslr_targets`, rfl/experiments/run_tslr.py --mode xsubj). Each source is
 re-centred on its own mean (Zanini et al., 2018), one logistic regression is fitted on
-the sources (C on their validation). A target is re-centred on the mean of its pool
+the sources (C on the validation subjects, each re-centred on its own trials,
+`tslr_validation`, or on the validation trials of the sources without them). A target is re-centred on the mean of its pool
 ('pool') or of its N labeled trials ('labeled'), then scored by the source model
 ('pooled'), by the source model refitted with its N trials ('pooled_plus', same C), or
 by a model of its N trials alone ('local', C by cross-validation as above).
 
-ReEig floors per fold (`python -m rfl.experiments.loso floors`): the floors file of
-analyze_covariances, computed without the targets of the fold.
+ReEig floors per fold (`python -m rfl.experiments.cross_subject floors`): the floors file of
+analyze_covariances, computed without the targets and the validation subjects of the
+fold.
 """
 
 from __future__ import annotations
@@ -64,10 +81,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 ROLES = ("adapt", "local")
-# Groups of target subjects: None, one subject per fold; k, k groups of consecutive
-# subjects.
-GROUPS: Dict[str, Optional[int]] = {"BNCI2014_001": None, "Weibo2014": None,
-                                    "PhysionetMI": 10, "Cho2017": 10, "Liu2024": 10}
+MAX_FOLDS = 10
+# The datasets of the protocol.
+DATASETS = ("BNCI2014_001", "Weibo2014", "PhysionetMI", "Cho2017", "Liu2024")
 # Calibration trials per class of the targets. PhysionetMI has about 19 trials per
 # class in the pool of a subject, Liu2024 about 17: their values are those of the
 # data-quantity study. Cho2017 has about 85.
@@ -75,6 +91,7 @@ NS: Dict[str, List[int]] = {"BNCI2014_001": [0, 5, 10, 20], "Weibo2014": [0, 5, 
                             "PhysionetMI": [0, 3, 5, 10], "Cho2017": [0, 5, 10, 20],
                             "Liu2024": [0, 3, 5, 10]}
 C_GRID = (0.01, 0.1, 1.0, 10.0, 100.0)          # the grid of run_tslr.py
+PROBE_C = 1.0                                   # linear probe of subject_validation
 CV_FOLDS = 5
 
 
@@ -82,20 +99,19 @@ CV_FOLDS = 5
 #  Folds and configuration
 # --------------------------------------------------------------------------- #
 def folds(dataset: str, subjects: Optional[Sequence[int]] = None) -> List[List[int]]:
-    """Target subjects of each fold of `dataset` (module docstring)."""
-    if dataset not in GROUPS:
-        raise SystemExit(f"{dataset}: no inter-subject folds (rfl/experiments/loso.py, "
-                         f"GROUPS covers {sorted(GROUPS)})")
+    """Target subjects of each fold of `dataset`: min(MAX_FOLDS, n) groups of
+    consecutive subjects, of sizes differing by at most one."""
+    if dataset not in DATASETS:
+        raise SystemExit(f"{dataset}: no cross-subject folds (rfl/experiments/"
+                         f"cross_subject.py covers {', '.join(DATASETS)})")
     from rfl.data.registry import get_subjects
     subs = list(subjects) if subjects is not None else get_subjects(dataset)
-    k = GROUPS[dataset]
-    if k is None:
-        return [[s] for s in subs]
-    return [[int(s) for s in g] for g in np.array_split(np.asarray(subs), k)]
+    return [[int(s) for s in g]
+            for g in np.array_split(np.asarray(subs), min(MAX_FOLDS, len(subs)))]
 
 
 def validate(config) -> None:
-    """Check the inter-subject fields of an ExperimentConfig (ValueError)."""
+    """Check the cross-subject fields of an ExperimentConfig (ValueError)."""
     targets = list(config.target_subjects or [])
     ns = list(config.target_ns or [])
     role = config.target_role
@@ -105,9 +121,9 @@ def validate(config) -> None:
     if k < 1:
         raise ValueError(f"target_group_size must be at least 1, got {k}")
     if not targets:
-        if ns or role != "adapt" or k != 1:
-            raise ValueError("target_role, target_ns and target_group_size need "
-                             "target_subjects")
+        if ns or role != "adapt" or k != 1 or getattr(config, "val_subjects", None):
+            raise ValueError("target_role, target_ns, target_group_size and "
+                             "val_subjects need target_subjects")
         return
     if k > 1 and role != "adapt":
         raise ValueError("target_group_size groups the targets for their adaptation: "
@@ -119,6 +135,15 @@ def validate(config) -> None:
     missing = [s for s in targets if s not in config.subjects]
     if missing:
         raise ValueError(f"target_subjects {missing} are not among the subjects")
+    held = list(getattr(config, "val_subjects", None) or [])
+    if held:
+        if role != "adapt":
+            raise ValueError("val_subjects are held out of the sources: use them with "
+                             "target_role 'adapt'")
+        if len(set(held)) != len(held) or set(held) & set(targets):
+            raise ValueError(f"val_subjects {held} must be distinct and not targets")
+        if [s for s in held if s not in config.subjects]:
+            raise ValueError(f"val_subjects {held} are not all among the subjects")
     if any(int(n) < 0 for n in ns) or len(set(ns)) != len(ns):
         raise ValueError(f"target_ns must be distinct non-negative numbers, got {ns}")
     if getattr(config, "split_type", "random") != "random":
@@ -131,8 +156,9 @@ def validate(config) -> None:
         if getattr(config, "fl_local_only", False):
             raise ValueError("target_role 'adapt' adapts a federated model: "
                              "--local-only has none (use target_role 'local')")
-        if len(targets) >= len(config.subjects):
-            raise ValueError("target_subjects leaves no source subject to train on")
+        if len(targets) + len(held) >= len(config.subjects):
+            raise ValueError("target_subjects and val_subjects leave no source subject "
+                             "to train on")
         if config.train_trials_per_class:
             raise ValueError("with target_role 'adapt', the targets get their N trials "
                              "from target_ns: train_trials_per_class would reduce the "
@@ -156,13 +182,17 @@ def validate(config) -> None:
 
 def add_target_args(p: argparse.ArgumentParser, roles: bool = True) -> None:
     """--target-subjects, --target-ns and (federated runner) --target-role."""
-    g = p.add_argument_group("inter-subject protocol (rfl/experiments/loso.py)")
+    g = p.add_argument_group("cross-subject protocol (rfl/experiments/cross_subject.py)")
     g.add_argument("--target-subjects", type=int, nargs="+", default=[],
                    help="Subjects set apart after the split: never trained on, adapted "
                         "and scored after training.")
     g.add_argument("--target-ns", type=int, nargs="+", default=[],
                    help="Calibration trials per class of the target adaptation (0: "
                         "unlabeled trials only). Empty: no adaptation.")
+    g.add_argument("--val-subjects", type=int, nargs="+", default=[],
+                   help="Source subjects held out for validation: never trained on, they "
+                        "score the model as a new subject receives it, for the schedule, "
+                        "early stopping and model selection (subject_validation).")
     g.add_argument("--target-group-size", type=int, default=1,
                    help="The targets form new clients of about this many consecutive "
                         "subjects: the adaptation also recomputes the batch-norm "
@@ -174,11 +204,12 @@ def add_target_args(p: argparse.ArgumentParser, roles: bool = True) -> None:
 
 
 def target_config(args) -> dict:
-    """The inter-subject fields of the configuration, from parsed arguments."""
+    """The cross-subject fields of the configuration, from parsed arguments."""
     return dict(target_subjects=[int(s) for s in args.target_subjects],
                 target_ns=[int(n) for n in args.target_ns],
                 target_role=getattr(args, "target_role", "adapt"),
-                target_group_size=int(args.target_group_size))
+                target_group_size=int(args.target_group_size),
+                val_subjects=[int(s) for s in getattr(args, "val_subjects", [])])
 
 
 def members(all_subjects: Sequence[int], config) -> List[int]:
@@ -188,7 +219,8 @@ def members(all_subjects: Sequence[int], config) -> List[int]:
         return list(all_subjects)
     if config.target_role == "local":
         return [s for s in all_subjects if s in targets]
-    return [s for s in all_subjects if s not in targets]
+    held = targets | set(getattr(config, "val_subjects", None) or [])
+    return [s for s in all_subjects if s not in held]
 
 
 # --------------------------------------------------------------------------- #
@@ -203,6 +235,22 @@ class Target:
     X_test: np.ndarray
     y_test: np.ndarray
     labeled: Dict[int, np.ndarray] = field(default_factory=dict)  # N -> pool positions
+
+
+@dataclass
+class Held:
+    """All the trials of one validation subject (module docstring, Validation)."""
+    subject: int
+    X: np.ndarray
+    y: np.ndarray
+
+
+def split_held(X_all: np.ndarray, y_all: np.ndarray, subject_of: np.ndarray,
+               config) -> List[Held]:
+    """The Held of each subject of config.val_subjects."""
+    subject_of = np.asarray(subject_of)
+    return [Held(int(s), X_all[subject_of == s], y_all[subject_of == s])
+            for s in (getattr(config, "val_subjects", None) or [])]
 
 
 def split_targets(X_all: np.ndarray, y_all: np.ndarray, subject_of: np.ndarray,
@@ -489,6 +537,36 @@ def evaluate_targets(model, targets: Sequence[Target], config, device, n_classes
     return out
 
 
+def subject_validation(model, held: Sequence[Held], config, device,
+                       shared_head: bool) -> Dict[str, float]:
+    """Validation loss, accuracy and F1 of `model` on the held-out subjects, as a new
+    subject receives it (module docstring, Validation): means over the subjects."""
+    from sklearn.metrics import f1_score
+    from sklearn.model_selection import StratifiedKFold
+    has_bn = bool(config.has_batch_norm())
+    W = model.classifier.weight.detach().double().cpu().numpy()
+    b = model.classifier.bias.detach().double().cpu().numpy()
+    loss, acc, f1 = [], [], []
+    for h in held:
+        ds = _dataset(config, h.X, h.y)
+        m = recalibrated(model, ds, device) if has_bn else copy.deepcopy(model)
+        F, y = features(m, ds, device), np.asarray(h.y)
+        if not shared_head:              # linear probe: fit on one half, score the other
+            fit, score = next(StratifiedKFold(2, shuffle=True,
+                                              random_state=_cv_seed(config, h.subject))
+                              .split(F, y))
+            Wp, bp = fit_head(F[fit], y[fit], len(b), np.zeros_like(W), np.zeros_like(b),
+                              PROBE_C)
+            logits, y = _logits(F[score], Wp, bp), y[score]
+        else:
+            logits = _logits(F, W, b)
+        loss.append(_loss(logits, y))
+        acc.append(float((logits.argmax(1) == y).mean()))
+        f1.append(float(f1_score(y, logits.argmax(1), average="macro", zero_division=0)))
+    return {"loss": float(np.mean(loss)), "acc": float(np.mean(acc)),
+            "f1": float(np.mean(f1))}
+
+
 def _summary(records, targets, ns, groups=None) -> Dict[str, Any]:
     return {"ns": ns, "subjects": [t.subject for t in targets],
             "groups": groups or [[t.subject] for t in targets],
@@ -563,34 +641,53 @@ def tslr_targets(X_src: np.ndarray, y_src: np.ndarray, C: float,
     return out
 
 
+def tslr_validation(X_src: np.ndarray, y_src: np.ndarray, C: float,
+                    held: Sequence[Held], config) -> float:
+    """Mean accuracy over the validation subjects of the pooled TS+LR model of C, each
+    subject re-centred on the mean of its own trials (module docstring, TS+LR)."""
+    from pyriemann.tangentspace import TangentSpace
+    from sklearn.linear_model import LogisticRegression
+
+    from rfl.experiments.run_tslr import _trace_normalise
+    clf = LogisticRegression(C=C, max_iter=5000).fit(X_src, y_src)
+    acc = []
+    for h in held:
+        covs = _trace_normalise(_dataset(config, h.X, h.y).covs.astype(np.float64))
+        V = TangentSpace(metric="riemann").fit(covs).transform(covs)
+        acc.append(float((clf.predict(V) == np.asarray(h.y)).mean()))
+    return float(np.mean(acc))
+
+
 # --------------------------------------------------------------------------- #
-#  Plan building blocks (rfl/experiments/plans/mi_loso*.py)
+#  Plan building blocks (rfl/experiments/plans/mi_xsubj*.py)
 # --------------------------------------------------------------------------- #
-SOURCE_KINDS = ("central", "fed_shared", "fed_fedper")
-FEDERATED_KINDS = ("fed_shared", "fed_fedper")
+def validation_subjects(dataset: str, fold: int) -> List[int]:
+    """The validation subjects of a fold: the targets of the next fold."""
+    f = folds(dataset)
+    return f[(fold + 1) % len(f)]
 
 
-def fold_args(dataset: str, fold: int, floors: bool, study: str = "loso") -> Tuple[str, ...]:
-    """The arguments of every run of a fold: its targets, and its own ReEig floors."""
-    out = ("--target-subjects", *map(str, folds(dataset)[fold]))
-    return out + (("--floors-file", floors_path(dataset, fold, study)) if floors else ())
+def fold_args(dataset: str, fold: int, floors: bool) -> Tuple[str, ...]:
+    """The arguments of every run of a fold: its targets, its validation subjects and
+    its own ReEig floors."""
+    out = ("--target-subjects", *map(str, folds(dataset)[fold]),
+           "--val-subjects", *map(str, validation_subjects(dataset, fold)))
+    return out + (("--floors-file", floors_path(dataset, fold)) if floors else ())
 
 
-def fold_variants(fold: int, bn: Sequence[str], ns: Sequence[int], n_classes: int):
-    """The Variants of one fold: the source arms with the batch norm kept on each
-    client (FedBN, also the centralised arm) or shared, and the local-from-scratch arms
-    of the targets, one per N > 0, with their batch sizes (rfl/experiments/datasize.py)."""
-    from rfl.experiments.datasize import batch_grid
-    from rfl.experiments.protocol import Variant
-    bn = tuple(bn)
-    out = {f"bn_f{fold}": Variant(args=bn, kinds=SOURCE_KINDS),
-           f"bnshared_f{fold}": Variant(args=bn + ("--no-fedbn",), kinds=FEDERATED_KINDS)}
-    for n in (n for n in ns if n > 0):
-        out[f"bn_U{n}_f{fold}"] = Variant(
-            args=bn + ("--target-role", "local", "--train-trials-per-class", str(n),
-                       "--bn-recalibrate"),
-            kinds=("fed_local",), space={"batch_size": batch_grid(n, n_classes)})
-    return out
+def local_args(args: Sequence[str]) -> Tuple[str, ...]:
+    """`args` without --val-subjects and its values: the local arms train on the
+    targets alone and select on their own N trials."""
+    out, skip = [], False
+    for a in args:
+        if a == "--val-subjects":
+            skip = True
+        elif skip and not a.startswith("--"):
+            continue
+        else:
+            skip = False
+            out.append(a)
+    return tuple(out)
 
 
 def with_target_ns(jobs: Sequence[Any], ns: Sequence[int]) -> List[Any]:
@@ -603,7 +700,7 @@ def with_target_ns(jobs: Sequence[Any], ns: Sequence[int]) -> List[Any]:
 
 
 def extend_rules(base: Dict[str, Dict], n_classes: int) -> Callable[[str], Dict]:
-    """EXTEND of an inter-subject plan: `base`, with the batch size of a local arm
+    """EXTEND of a cross-subject plan: `base`, with the batch size of a local arm
     (..._U<N>_f<k>) bounded by the training set of a target reduced to N."""
     import math
     import re
@@ -622,69 +719,70 @@ def extend_rules(base: Dict[str, Dict], n_classes: int) -> Callable[[str], Dict]
 # --------------------------------------------------------------------------- #
 #  ReEig floors per fold
 # --------------------------------------------------------------------------- #
-def floors_dir(dataset: str, fold: int, study: str = "loso") -> str:
-    """Folder of the floors file of one fold. Each study ('loso', 'xsubj') has its own,
-    so that two studies never write the same file."""
+def floors_dir(dataset: str, fold: int) -> str:
+    """Folder of the floors file of one fold."""
     from rfl.experiments.grid import results_root
-    return str(results_root() / "reeig_floors" / study / f"{dataset}_f{fold}")
+    return str(results_root() / "reeig_floors" / "xsubj" / f"{dataset}_f{fold}")
 
 
-def floors_path(dataset: str, fold: int, study: str = "loso") -> str:
+def floors_path(dataset: str, fold: int) -> str:
     from rfl.experiments.analyze_covariances import floors_file
-    return floors_file(dataset, floors_dir(dataset, fold, study))
+    return floors_file(dataset, floors_dir(dataset, fold))
 
 
 def floors_ready(dataset: str, architectures: Sequence[str],
-                 tags: Sequence[str] = (), study: str = "loso") -> bool:
+                 tags: Sequence[str] = ()) -> bool:
     """Every fold has a floors file covering `architectures` (with the floors of each
-    of `tags`, for example 'inbn'), computed without the targets of the fold as they
-    are now."""
+    of `tags`, for example 'inbn'), computed without the targets and the validation
+    subjects of the fold as they are now."""
     import json
     for k, targets in enumerate(folds(dataset)):
-        path = Path(floors_path(dataset, k, study))
+        path = Path(floors_path(dataset, k))
         if not path.exists():
             return False
         data = json.loads(path.read_text())
         archs = data.get("architectures", {})
         if (not all(a in archs and all(archs[a].get(t) for t in tags)
                     for a in architectures)
-                or sorted(data.get("meta", {}).get("exclude_subjects", [])) != sorted(targets)):
+                or sorted(data.get("meta", {}).get("exclude_subjects", []))
+                != sorted(targets + validation_subjects(dataset, k))):
             return False
     return True
 
 
-def write_fold_floors(dataset: str, architectures: Sequence[str], study: str = "loso",
+def write_fold_floors(dataset: str, architectures: Sequence[str],
                       client_sizes: Sequence[int] = ()) -> None:
-    """The floors file of each fold, without its targets (analyze_covariances)."""
+    """The floors file of each fold, without its targets and validation subjects
+    (analyze_covariances)."""
     from rfl.experiments import analyze_covariances as AC
     for k, targets in enumerate(folds(dataset)):
-        print(f"fold {k}: targets {targets}")
-        d = floors_dir(dataset, k, study)
+        held = validation_subjects(dataset, k)
+        print(f"fold {k}: targets {targets}, validation {held}")
+        d = floors_dir(dataset, k)
         AC.main(["--datasets", dataset, "--max-subjects", "0",
-                 "--exclude-subjects", *map(str, targets),
+                 "--exclude-subjects", *map(str, targets + held),
                  "--architectures", *architectures, "--floors-dir", d,
                  *(["--client-sizes", *map(str, client_sizes)] if client_sizes else []),
                  "--output-dir", os.path.join(d, "analysis")])
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
-    p = argparse.ArgumentParser(description="Inter-subject folds and their ReEig floors.")
+    p = argparse.ArgumentParser(description="Cross-subject folds and their ReEig floors.")
     sub = p.add_subparsers(dest="cmd", required=True)
     f = sub.add_parser("folds", help="print the target subjects of each fold")
     f.add_argument("--dataset", required=True)
     fl = sub.add_parser("floors", help="write the floors file of every fold")
     fl.add_argument("--dataset", required=True)
     fl.add_argument("--architectures", nargs="+", required=True)
-    fl.add_argument("--study", default="loso", choices=["loso", "xsubj"],
-                    help="Folder of the floors (one per study).")
     fl.add_argument("--client-sizes", type=int, nargs="+", default=[],
                     help="Input-batch-norm floors of clients of these sizes.")
     a = p.parse_args(argv)
     if a.cmd == "folds":
         for k, t in enumerate(folds(a.dataset)):
-            print(f"f{k}: {' '.join(map(str, t))}")
+            print(f"f{k}: targets {' '.join(map(str, t))}, validation "
+                  f"{' '.join(map(str, validation_subjects(a.dataset, k)))}")
     else:
-        write_fold_floors(a.dataset, a.architectures, a.study, a.client_sizes)
+        write_fold_floors(a.dataset, a.architectures, a.client_sizes)
 
 
 if __name__ == "__main__":

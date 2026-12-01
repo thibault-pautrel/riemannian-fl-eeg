@@ -40,7 +40,7 @@ from torch.utils.data import DataLoader
 
 from rfl.data.data_utils import load_moabb_dataset, create_splits, filter_binary_task, resolve_resample
 from rfl.data.reduction import reduction_config
-from rfl.experiments.loso import target_config
+from rfl.experiments.cross_subject import target_config
 from rfl.data.datasets import build_dataset
 from rfl.data.registry import dataset_default, get_sampling_rate, is_known_dataset
 from rfl.models.eegnet import create_eegnet
@@ -139,20 +139,23 @@ def prepare_centralized_data(
         verbose=True,
         strata=strata,
     )
-    targets = []
+    targets, held = [], []
     if config is not None and (config.train_trials_per_class or config.target_subjects):
         # On the indices of the same split as create_splits and the federated runs:
         # fewer calibration trials per subject (rfl/data/reduction.py), or target
-        # subjects set apart (rfl/experiments/loso.py).
+        # subjects set apart (rfl/experiments/cross_subject.py).
         from rfl.data.data_utils import split_indices
         tr, va, te = split_indices(y, val_size, test_size, data_split_seed, strata)
         subject_of = np.asarray(meta.reset_index(drop=True)['subject'])
         if config.target_subjects:
-            from rfl.experiments.loso import split_targets
+            from rfl.experiments.cross_subject import split_held, split_targets
             targets = split_targets(X, y, subject_of, tr, va, te, list(subjects), config)
-            source = ~np.isin(subject_of, list(config.target_subjects))
+            held = split_held(X, y, subject_of, config)
+            source = ~np.isin(subject_of, list(config.target_subjects)
+                              + list(config.val_subjects))
             tr, va, te = (np.sort(i[source[i]]) for i in (tr, va, te))
-            print(f"[Data] target subjects {list(config.target_subjects)} set apart: "
+            print(f"[Data] target subjects {list(config.target_subjects)} and validation "
+                  f"subjects {list(config.val_subjects)} set apart: "
                   f"train={len(tr)} val={len(va)} test={len(te)} on the sources")
         if config.train_trials_per_class:
             from rfl.data.reduction import reduce_indices
@@ -172,7 +175,8 @@ def prepare_centralized_data(
         subject_all = np.asarray(meta.reset_index(drop=True)['subject'])
         test_idx = np.sort(split_indices(y, val_size, test_size, data_split_seed, strata)[2])
         if config is not None and config.target_subjects:
-            test_idx = test_idx[~np.isin(subject_all[test_idx], list(config.target_subjects))]
+            test_idx = test_idx[~np.isin(subject_all[test_idx], list(config.target_subjects)
+                                         + list(config.val_subjects))]
         test_subjects = subject_all[test_idx]
         assert len(test_subjects) == len(split_data['test'][1])
 
@@ -195,7 +199,8 @@ def prepare_centralized_data(
         'sampling_rate': sampling_rate,
         'dataset_name': dataset_name,
         'subjects': subjects,
-        'targets': targets,              # rfl/experiments/loso.py, not written to disk
+        'targets': targets,              # rfl/experiments/cross_subject.py, not written to disk
+        'held': held,                    # validation subjects, idem
         'test_subjects': test_subjects,  # subject of each test trial, or None
     }
     
@@ -362,6 +367,14 @@ def run_centralized_experiment(
     print("Starting Centralized Training")
     print(f"{'='*70}\n")
     
+    def held_validation(m):
+        """Validation on the validation subjects (rfl/experiments/cross_subject.py):
+        it replaces the validation trials of the sources for every decision."""
+        from rfl.experiments.cross_subject import subject_validation
+        v = subject_validation(m, info['held'], config, device, shared_head=True)
+        return v['loss'], v['acc'], {'f1_macro': v['f1']}
+    val_fn = held_validation if info.get('held') else None
+
     training_results = train_model(
         model=model,
         train_loader=train_loader,
@@ -373,6 +386,7 @@ def run_centralized_experiment(
         evaluator=evaluator,
         is_spdnet=is_spdnet,
         test_loader=test_loader,
+        val_fn=val_fn,
     )
     
     # The test split is used once, here. With report_rule='selected' the checkpoint
@@ -394,9 +408,11 @@ def run_centralized_experiment(
         # of the reported model, then its validation metrics. The reported validation
         # field (final_* with report 'last', best_* with 'selected') takes the new values.
         from rfl.models.bn_recalibration import recalibrate
-        loss0, acc0 = _evaluate(model, val_loader, criterion, device)
+        evaluate = ((lambda: val_fn(model)[:2]) if val_fn
+                    else (lambda: _evaluate(model, val_loader, criterion, device)))
+        loss0, acc0 = evaluate()
         recalibrate(model, train_loader, device)
-        loss, acc = _evaluate(model, val_loader, criterion, device)
+        loss, acc = evaluate()
         val_before_recalibration = {'val_acc': acc0, 'val_loss': loss0}
         prefix = 'final' if str(config.report_rule) == 'last' else 'best'
         training_results[f'{prefix}_val_acc'] = acc
@@ -406,8 +422,8 @@ def run_centralized_experiment(
               f"{acc0:.4f} -> {acc:.4f} (model saved to model_recalibrated.pt)")
     target_metrics = None
     if info.get('targets') and config.target_ns:
-        # New subjects (rfl/experiments/loso.py): the reported model, adapted.
-        from rfl.experiments.loso import evaluate_targets
+        # New subjects (rfl/experiments/cross_subject.py): the reported model, adapted.
+        from rfl.experiments.cross_subject import evaluate_targets
         target_metrics = evaluate_targets(model, info['targets'], config, device,
                                           info['n_classes'], shared_head=True)
     test_results = evaluator.evaluate_and_save(
@@ -564,7 +580,7 @@ def _build_arg_parser():
     p.add_argument("--cov-regularization", type=float, default=0.0)
     from rfl.data.reduction import add_reduction_args
     add_reduction_args(p)
-    from rfl.experiments.loso import add_target_args
+    from rfl.experiments.cross_subject import add_target_args
     add_target_args(p, roles=False)
 
     # Training

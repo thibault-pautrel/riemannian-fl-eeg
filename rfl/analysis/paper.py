@@ -1,10 +1,11 @@
-"""LaTeX tables and pgfplots figures of the batch-norm and data-quantity studies.
+"""LaTeX tables and pgfplots figures of the batch-norm, data-quantity and cross-subject
+studies.
 
-    python -m rfl.analysis.paper BNCI2014_001 --out paper/BNCI2014_001 [--loso]
+    python -m rfl.analysis.paper BNCI2014_001 --out paper/BNCI2014_001 [--xsubj]
 
 Reads the final runs of one dataset under $RFL_RESULTS (mi_<dataset>_bn, _bn_eegnet,
-_datasize, _datasize_eegnet, _datasize_iid, _datasize_iid_eegnet, and with --loso _loso,
-_loso_eegnet, _loso_tslr) and writes, for the studies that have runs:
+_datasize, _datasize_eegnet, _datasize_iid, _datasize_iid_eegnet, and with --xsubj
+_xsubj, _xsubj_eegnet, _xsubj_tslr) and writes, for the studies that have runs:
 
     tab_bn.tex                 batch norm: client mean test accuracy of every arm
     tab_bn_tests.tex, bn_tests.csv
@@ -15,8 +16,8 @@ _loso_eegnet, _loso_tslr) and writes, for the studies that have runs:
                                clients, then IID clients (the control)
     fig_datasize.tex           data quantity: the same as a figure, one panel per network
                                and client partition
-    tab_loso*.tex, fig_loso.tex, loso_tests.csv
-                               with --loso: inter-subject study (rfl/analysis/loso.py)
+    tab_xsubj*.tex, fig_xsubj.tex, xsubj_*.csv
+                               with --xsubj: cross-subject study (rfl/analysis/xsubj.py)
     clients.csv                every final run: test accuracy of each client
     results.tex, results.pdf   one document with all of them (pdf when pdflatex is found)
 
@@ -488,14 +489,12 @@ def document(out: Path, dataset: str) -> Path:
              "\\usepgfplotslibrary{groupplots}", "\\pgfplotsset{compat=1.16}",
              f"\\title{{Results on {name}}}", "\\date{\\today}",
              "\\begin{document}", "\\maketitle"]
-    from rfl.analysis import loso as LO
-    captions = {**CAPTIONS, **LO.CAPTIONS, **LO.subject_captions(out)}
-    loso = ["tab_loso", "fig_loso", "tab_loso_tests",
-            *sorted(p.stem for p in out.glob("tab_loso_subjects_*.tex"))]
+    from rfl.analysis import xsubj as XS
+    captions = {**CAPTIONS, **XS.captions(out)}
     for title, names in (("Batch norm", ("tab_bn", "tab_bn_tests", "tab_bn_clients_spdnet",
                                          "tab_bn_clients_eegnet", "fig_bn_rounds")),
                          ("Data quantity", ("tab_datasize", "fig_datasize")),
-                         ("Inter-subject", loso)):
+                         ("Cross-subject", XS.names(out))):
         names = [n for n in names if (out / f"{n}.tex").exists()]
         if not names:
             continue
@@ -534,7 +533,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     p.add_argument("--out", default=None, help="output folder (default: paper/<dataset>)")
     p.add_argument("--results", default=os.environ.get("RFL_RESULTS", "results"),
                    help="results folder (default: $RFL_RESULTS)")
-    p.add_argument("--loso", action="store_true", help="add the inter-subject study")
+    p.add_argument("--xsubj", action="store_true", help="add the cross-subject study")
     a = p.parse_args(argv)
     root, out = Path(a.results), Path(a.out or f"paper/{a.dataset}")
     out.mkdir(parents=True, exist_ok=True)
@@ -565,12 +564,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         datasize_figure(t, out / "fig_datasize.tex")
         details.append(client_details(ds).assign(study="datasize"))
 
-    if a.loso:
-        from rfl.analysis import loso as LO
-        rec = LO.write_all(root, a.dataset, out)
+    if a.xsubj:
+        from rfl.analysis import xsubj as XS
+        rec = XS.write_all(root, a.dataset, out)
         if rec is not None:
             details.append(rec.rename(columns={"acc": "test_acc"})
-                           .assign(study="loso", subjects=rec.subject.astype(str)))
+                           .assign(study="xsubj", subjects=rec.subject.astype(str)))
 
     if not details:
         raise SystemExit(f"no final run of {a.dataset} under {root}")

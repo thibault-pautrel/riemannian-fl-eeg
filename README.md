@@ -63,7 +63,7 @@ Lee2019_MI, Liu2024. One client per subject by default. Data go to `$MNE_DATA` (
 | `--train-trials-per-class N` | keep N training trials per class and subject |
 | `--subjects-per-client 5 --bn-per-subject` | clients of 5 subjects, batch-norm statistics per subject |
 | `--input-batch-norm` | SPD batch norm on the input, before the first BiMap |
-| `--target-subjects S --target-ns 0 5` | inter-subject protocol: train without S, then adapt to S |
+| `--target-subjects S --val-subjects V --target-ns 0 5` | cross-subject protocol: train without S and V, select on V, then adapt to S |
 | `--dp-enabled --dp-target-eps 10` | record-level differential privacy |
 | `--dp-enabled --dp-level client --secure-aggregation` | client-level differential privacy (`--dp-adaptive-clip`: C follows a quantile of the update norms) |
 
@@ -83,9 +83,8 @@ within 3000 rounds, and the model of the lowest validation loss is reported.
 | `mi_eegnet_bn` | The same for EEGNet |
 | `mi_datasize` (`_eegnet`, `_tslr`) | From how many trials per class does federation beat local training? |
 | `mi_study` | All of them, for one dataset |
-| `mi_loso` (`_eegnet`, `_tslr`, `_study`) | What does a model trained on other subjects give a new subject, with N calibration trials? |
 | `mi_agg` (`_calib`) | How do the Stiefel aggregation rules interact with the client partition, the participation and the number of local epochs (two-block SPDNet, FedPer + FedBN)? |
-| `mi_xsubj` (`_calib`) | Does a federated SPDNet generalise to a new client of several subjects (clients of 1 or 5 subjects, input batch norm, statistics per client or per subject)? |
+| `mi_xsubj` (`_calib`, `_eegnet`, `_tslr`) | Does a model trained on other subjects, centrally or federated, generalise to a new subject, with N calibration trials (nested cross-validation over subjects; clients of 1 or 5 subjects, input batch norm, statistics per client or per subject)? |
 
 ```bash
 export RFL_DATASET=BNCI2014_001
@@ -97,7 +96,7 @@ python -m rfl.analysis.stats results/mi_BNCI2014_001_bn/final --factor arch --by
 python -m rfl.analysis.datasize results/mi_BNCI2014_001_datasize*/final --out datasize --pairs
 python -m rfl.analysis.paper BNCI2014_001 --out paper/BNCI2014_001   # LaTeX tables and figures
 python -m rfl.analysis.aggregation results/mi_BNCI2014_001_agg/final --out agg   # mi_agg
-python -m rfl.analysis.xsubj results/mi_PhysionetMI_xsubj/final --out xsubj        # mi_xsubj
+python -m rfl.analysis.xsubj PhysionetMI --out paper/PhysionetMI                   # mi_xsubj
 ```
 
 On an HTCondor cluster, `bash condor/submit_dag.sh mi_study` runs the same pipeline as

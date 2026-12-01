@@ -167,6 +167,7 @@ def train_model(
     evaluator: Any,  # Evaluator
     is_spdnet: bool = False,
     test_loader: Any = None,
+    val_fn: Any = None,
 ) -> Dict[str, Any]:
     """Train with the protocol described in the module docstring.
 
@@ -186,6 +187,9 @@ def train_model(
         is_spdnet: Whether the model is an SPDNet (no max-norm constraints).
         test_loader: Optional test loader. Its per-epoch metrics are recorded in the
             history for plotting only and never used for any decision.
+        val_fn: Optional function of the model returning (loss, accuracy, {'f1_macro'})
+            that replaces the evaluation on `val_loader` (the validation subjects of
+            rfl/experiments/cross_subject.py).
 
     Returns:
         Dict with keys 'history' (per-epoch lists), 'selection_metric', 'best_epoch'
@@ -304,13 +308,16 @@ def train_model(
         from rfl.training.divergence import check_finite
         check_finite(train_loss, f"epoch {epoch}")
 
-        val_loss, val_acc, val_metrics = evaluator.evaluate(
-            model=model,
-            dataloader=val_loader,
-            criterion=criterion,
-            device=device,
-            desc=f"Epoch {epoch} [Val]"
-        )
+        if val_fn is not None:
+            val_loss, val_acc, val_metrics = val_fn(model)
+        else:
+            val_loss, val_acc, val_metrics = evaluator.evaluate(
+                model=model,
+                dataloader=val_loader,
+                criterion=criterion,
+                device=device,
+                desc=f"Epoch {epoch} [Val]"
+            )
 
         # Test curve for plotting only. No decision reads it.
         if test_loader is not None:

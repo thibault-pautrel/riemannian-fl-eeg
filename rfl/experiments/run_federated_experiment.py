@@ -62,7 +62,7 @@ import torch.nn as nn
 
 
 from rfl.data.reduction import reduction_config
-from rfl.experiments.loso import target_config
+from rfl.experiments.cross_subject import target_config
 from rfl.data.registry import DATASET_CONFIGS, dataset_default
 from rfl.experiments.run_centralized_experiment import _spd_bn_config, warn_uncalibrated
 from rfl.federated.fl_config import FLConfig
@@ -175,14 +175,14 @@ def run_federated_experiment(
     log_environment(save_dir)
 
     # ---- clients ------------------------------------------------------------
-    targets = []                     # inter-subject protocol (rfl/experiments/loso.py)
+    targets, held = [], []           # cross-subject protocol (rfl/experiments/cross_subject.py)
     if synthetic_clients is not None:
         from rfl.data.synthetic import load_clients
         from rfl.federated.server import create_fl_clients_synthetic
         clients = create_fl_clients_synthetic(
             load_clients(synthetic_clients), config, device, verbose=verbose)
     else:
-        clients, targets = create_fl_clients_and_targets(
+        clients, targets, held = create_fl_clients_and_targets(
             dataset_name=dataset_name,
             all_subjects=subjects,
             subjects_per_client=config.fl_subjects_per_client,
@@ -229,6 +229,7 @@ def run_federated_experiment(
 
     # ---- federated training --------------------------------------------------
     server = FLServer(global_model=global_model, config=config, device=device)
+    server.held = held               # validation subjects: they drive the selection
     criterion = nn.CrossEntropyLoss()
 
     if verbose:
@@ -311,6 +312,13 @@ def run_federated_experiment(
         ev = server.evaluate_clients(clients, criterion, local_only=True)
         metrics_before_recalibration = final_metrics
         final_metrics = {**final_metrics, **_metrics_of(ev), "bn_recalibrated": True}
+        if held:
+            # The validation of the reported model stays that of the validation subjects.
+            v = server.validate_held(clients, reported_state)
+            final_metrics.update(source_val_acc=final_metrics["global_val_acc"],
+                                 source_val_loss=final_metrics["global_val_loss"],
+                                 global_val_acc=v["acc"], global_val_f1=v["f1"],
+                                 global_val_loss=v["loss"])
         # The saved global model must be the reported one (shared batch norm: the
         # combined statistics live in the global state).
         server.save_global_model(os.path.join(save_dir, "global_model_final.pt"))
@@ -320,10 +328,10 @@ def run_federated_experiment(
                   f"{metrics_before_recalibration.get('global_val_acc', float('nan')):.4f}"
                   f" -> {final_metrics['global_val_acc']:.4f}")
 
-    # ---- new subjects (rfl/experiments/loso.py): the reported model, adapted ------
+    # ---- new subjects (rfl/experiments/cross_subject.py): the reported model, adapted ------
     target_metrics = None
     if targets and config.target_ns:
-        from rfl.experiments.loso import evaluate_targets, new_subject_model
+        from rfl.experiments.cross_subject import evaluate_targets, new_subject_model
         weights = ([float(c.n_samples) for c in clients] if config.fl_weight_by_samples
                    else [1.0] * len(clients))
         target_metrics = evaluate_targets(
@@ -576,7 +584,7 @@ def _build_arg_parser():
     g.add_argument("--cov-regularization", type=float, default=0.0)
     from rfl.data.reduction import add_reduction_args
     add_reduction_args(p)
-    from rfl.experiments.loso import add_target_args
+    from rfl.experiments.cross_subject import add_target_args
     add_target_args(p)
 
     # -- federation ------------------------------------------------------------
@@ -656,9 +664,9 @@ def _build_arg_parser():
                         "the update norms (Andrew et al., 2021), at a share of the budget.")
     g.add_argument("--dp-clip-quantile", type=float, default=0.5,
                    help="Target share of the updates inside the ball.")
-    g.add_argument("--dp-clip-lr", type=float, default=0.2,
+    g.add_argument("--dp-clip-lr", type=float, default=0.1,
                    help="Rate of the geometric update of C.")
-    g.add_argument("--dp-clip-budget", type=float, default=0.1,
+    g.add_argument("--dp-clip-budget", type=float, default=0.2,
                    help="Share of the per-round privacy (mu_r^2) spent on the clipping "
                         "bits.")
     g.add_argument("--dp-target-eps", type=float, default=10.0, help="Target epsilon.")

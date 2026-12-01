@@ -18,15 +18,15 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-# Defaults of the inter-subject fields, left out of to_dict (see there).
+# Defaults of the cross-subject fields, left out of to_dict (see there).
 TARGET_DEFAULTS = {"target_subjects": [], "target_role": "adapt", "target_ns": [],
-                   "target_group_size": 1}
+                   "target_group_size": 1, "val_subjects": []}
 # Fields added later, left out of to_dict at these defaults for the same reason.
 LATER_DEFAULTS = {**TARGET_DEFAULTS, "spdnet_reeig_percentile_2": None,
                   "spdnet_input_batch_norm": False, "fl_bn_per_subject": False,
                   "dp_level": "record", "dp_secure_aggregation": False,
-                  "dp_adaptive_clip": False, "dp_clip_quantile": 0.5, "dp_clip_lr": 0.2,
-                  "dp_clip_budget": 0.1, "dp_sigma_bit": 0.0}
+                  "dp_adaptive_clip": False, "dp_clip_quantile": 0.5, "dp_clip_lr": 0.1,
+                  "dp_clip_budget": 0.2, "dp_sigma_bit": 0.0}
 
 
 @dataclass
@@ -96,7 +96,7 @@ class ExperimentConfig:
     calibration_order: str = 'random'          # 'random' | 'chronological'
     reduced_subjects: int = 0                  # reduce K subjects only (0: all)
 
-    # ==================== Inter-subject protocol (rfl/experiments/loso.py) ===========
+    # ============ Cross-subject protocol (rfl/experiments/cross_subject.py) ============
     # Target subjects of a leave-subjects-out fold. Empty: the within-subject protocol.
     # The split is that of all `subjects`, then the targets are set apart.
     target_subjects: List[int] = field(default_factory=list)
@@ -111,6 +111,11 @@ class ExperimentConfig:
     # (create_client_subject_mapping). Above 1, the adaptation also recomputes the batch-
     # norm statistics on the unlabeled trials of the whole new client ('client').
     target_group_size: int = 1
+    # Source subjects held out for validation (target_role 'adapt'): they never train,
+    # and the validation metrics that drive the schedule, early stopping and model
+    # selection are those of the reported model on them, as a new subject receives it
+    # (cross_subject.subject_validation). Empty: the validation trials of the sources.
+    val_subjects: List[int] = field(default_factory=list)
 
     # ==================== Model ====================
     model_type: str = 'spdnet'          # 'spdnet' | 'eegnet'
@@ -328,7 +333,7 @@ class ExperimentConfig:
             raise ValueError("val_size + test_size must leave a non-empty training split")
         from rfl.data import reduction
         reduction.validate(self)
-        from rfl.experiments.loso import validate as validate_targets
+        from rfl.experiments.cross_subject import validate as validate_targets
         validate_targets(self)
         if self.spdnet_bn_recalibrate and not self.has_batch_norm():
             raise ValueError("spdnet_bn_recalibrate needs a batch norm: SPDNet with "
@@ -450,7 +455,7 @@ class ExperimentConfig:
     def to_dict(self) -> Dict[str, Any]:
         """All dataclass fields as a dict.
 
-        The inter-subject fields, and the other fields of LATER_DEFAULTS, are left out
+        The cross-subject fields, and the other fields of LATER_DEFAULTS, are left out
         at their defaults, so that the hash and the config.json of a run that does not
         use them are those of the code before them.
         """

@@ -83,7 +83,6 @@ def _sequential(loader) -> DataLoader:
     return DataLoader(loader.dataset, batch_size=256, shuffle=False)
 
 
-
 @torch.no_grad()
 def layer_statistics(model: nn.Module, module: nn.Module, loader, device
                      ) -> Dict[str, torch.Tensor]:
