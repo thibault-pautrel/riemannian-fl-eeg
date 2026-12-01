@@ -837,8 +837,11 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
 
     # ---- one global split, identical to the centralized one -------------------
     split_seed = int(config.data_split_seed)
+    from rfl.data.data_utils import split_strata
+    strata = split_strata(dataset_name, y_all, meta_all['subject'])
     train_idx, val_idx, test_idx = split_indices(y_all, float(config.val_size),
-                                                 float(config.test_size), split_seed)
+                                                 float(config.test_size), split_seed,
+                                                 strata)
 
     train_set, val_set, test_set = set(train_idx), set(val_idx), set(test_idx)
     if verbose:

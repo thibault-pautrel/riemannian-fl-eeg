@@ -1,8 +1,8 @@
 """Metadata of the supported MOABB motor-imagery datasets.
 
 `DATASET_CONFIGS` maps a dataset name to its classes, MOABB event names, subject ids,
-native sampling rate (Hz) and, where needed, sessions and epoch window (tmin, tmax in
-seconds). The MOABB classes are imported lazily by `get_moabb_class`, so this module
+native sampling rate (Hz) and, where needed, sessions, epoch window (tmin, tmax in
+seconds) and `split_by_subject` (the random split stratified by subject and label). The MOABB classes are imported lazily by `get_moabb_class`, so this module
 works without moabb installed (the synthetic-data workflow needs no MOABB).
 
 `DATASET_DEFAULTS` holds the SPDNet architecture used for each dataset in the two papers
@@ -67,13 +67,17 @@ DATASET_CONFIGS: Dict[str, Dict[str, Any]] = {
         "tmin": 0.0,
         "tmax": 3.0,
     },
-    # Liu2024: 50 acute stroke patients, 29 EEG channels (the two EOG channels are not
-    # EEG), 20 trials per class in one session, imagery window of 4 s (MOABB interval).
+    # Liu2024: 50 acute stroke patients, 29 EEG channels (MOABB types HEOL and VEOR as
+    # EOG and the paradigm keeps EEG only), 20 trials per class in one session, imagery
+    # window of 4 s (MOABB interval). With 40 trials per subject, a split stratified by
+    # label only leaves some subjects without validation trials: the split is
+    # stratified by subject and label (split_by_subject, data_utils.split_strata).
     "Liu2024": {
         "n_classes": 2,
         "events": ["left_hand", "right_hand"],
         "subjects": list(range(1, 51)),
         "sampling_rate": 500,
+        "split_by_subject": True,
     },
     "Lee2019_MI": {
         "n_classes": 2,

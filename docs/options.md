@@ -105,8 +105,11 @@ the section "Inter-subject".
 ## Data
 
 Trials are band-pass filtered (8 to 32 Hz) and resampled to 128 Hz. SPDNet uses one
-covariance matrix per trial, EEGNet the raw trials. The split (75/10/15, stratified,
-seeded by `--seed`) is the same for centralised and federated runs. The preprocessed
+covariance matrix per trial, EEGNet the raw trials. The split (75/10/15, stratified by
+label, seeded by `--seed`) is the same for centralised and federated runs. Liu2024 (40
+trials per subject) stratifies it by subject and label (`split_by_subject` in the
+registry), so that every subject has validation trials (2 per class) and test trials
+(3 per class). The preprocessed
 trials are cached in `$MNE_DATA/rfl-cache` (`RFL_DATA_CACHE=off` disables it).
 
 To add a dataset: an entry in `DATASET_CONFIGS` and `MNE_PATH_KEYS`

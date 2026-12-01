@@ -126,6 +126,8 @@ def prepare_centralized_data(
         print("      This maximizes training data and provides standard ML split.")
     print(f"{'='*70}\n")
     
+    from rfl.data.data_utils import split_strata
+    strata = split_strata(dataset_name, y, meta.reset_index(drop=True)['subject'])
     split_data = create_splits(
         X=X,
         y=y,
@@ -134,7 +136,8 @@ def prepare_centralized_data(
         val_size=val_size,
         test_size=test_size,
         random_state=data_split_seed,
-        verbose=True
+        verbose=True,
+        strata=strata,
     )
     targets = []
     if config is not None and (config.train_trials_per_class or config.target_subjects):
@@ -142,7 +145,7 @@ def prepare_centralized_data(
         # fewer calibration trials per subject (rfl/data/reduction.py), or target
         # subjects set apart (rfl/experiments/loso.py).
         from rfl.data.data_utils import split_indices
-        tr, va, te = split_indices(y, val_size, test_size, data_split_seed)
+        tr, va, te = split_indices(y, val_size, test_size, data_split_seed, strata)
         subject_of = np.asarray(meta.reset_index(drop=True)['subject'])
         if config.target_subjects:
             from rfl.experiments.loso import split_targets

@@ -417,18 +417,32 @@ def filter_binary_task(
     return X, y, meta
 
 
+def split_strata(dataset_name: str, y: np.ndarray, subject_of) -> np.ndarray:
+    """The strata of the random split: the label, or the pair (subject, label) for the
+    datasets of the registry with `split_by_subject` (few trials per subject: a split
+    stratified by label only can leave a subject without validation trials)."""
+    y = np.asarray(y)
+    if not DATASET_CONFIGS.get(dataset_name, {}).get("split_by_subject"):
+        return y
+    _, subject_code = np.unique(np.asarray(subject_of), return_inverse=True)
+    return subject_code * (int(y.max()) + 1) + y
+
+
 def split_indices(y: np.ndarray, val_size: float, test_size: float,
-                  seed: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                  seed: int, strata: Optional[np.ndarray] = None
+                  ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """(train, val, test) indices of the stratified split shared by every runner.
 
     The test set is drawn first, then the validation set from the rest, both stratified
-    by label and seeded by `seed`: the split of `create_splits(split_type='random')`.
+    by `strata` (default: the label, see `split_strata`) and seeded by `seed`: the split
+    of `create_splits(split_type='random')`.
     """
+    strata = np.asarray(y) if strata is None else np.asarray(strata)
     indices = np.arange(len(y))
     train_val, test = train_test_split(indices, test_size=test_size, random_state=seed,
-                                       stratify=y)
+                                       stratify=strata)
     train, val = train_test_split(train_val, test_size=val_size / (1.0 - test_size),
-                                  random_state=seed, stratify=y[train_val])
+                                  random_state=seed, stratify=strata[train_val])
     return train, val, test
 
 
@@ -440,7 +454,8 @@ def create_splits(
     val_size: float = 0.15,
     test_size: float = 0.15,
     random_state: int = 42,
-    verbose: bool = True
+    verbose: bool = True,
+    strata: Optional[np.ndarray] = None,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     """Split trials into train, validation and test sets.
 
@@ -451,7 +466,8 @@ def create_splits(
         'subject'        stratified train/val/test split within each subject
                          (subjects with fewer than 10 trials are skipped).
         'cross-subject'  the last subjects (fraction test_size) form the test set.
-        'random'         stratified split of all trials.
+        'random'         stratified split of all trials (`split_indices`, by `strata`,
+                         the label by default).
 
     In every case the validation fraction is val_size of the total, obtained as
     val_size / (1 - test_size) of the non-test part.
@@ -465,6 +481,7 @@ def create_splits(
         test_size: Test fraction.
         random_state: Seed of the splits.
         verbose: Print split sizes.
+        strata: Strata of the 'random' split (`split_strata`). None: the label.
 
     Returns:
         Dict with keys 'train', 'val', 'test', each an (X, y) pair. 'val' may be empty.
@@ -605,14 +622,8 @@ def create_splits(
             logger.info(f"Test subjects: {test_subjects}")
 
     if split_type == 'random' and train_mask is None:
-        train_idx, test_idx = train_test_split(
-            np.arange(n_trials), test_size=test_size,
-            random_state=random_state, stratify=y
-        )
-        train_idx, val_idx = train_test_split(
-            train_idx, test_size=val_size/(1-test_size),
-            random_state=random_state, stratify=y[train_idx]
-        )
+        train_idx, val_idx, test_idx = split_indices(y, val_size, test_size,
+                                                     random_state, strata)
 
         train_mask = np.zeros(n_trials, dtype=bool)
         train_mask[train_idx] = True

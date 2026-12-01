@@ -15,8 +15,8 @@ The protocol of the study:
    3 seeds: stage 1 tunes the learning rate and the batch size of each candidate
    architecture (q = 15), stage 2 the percentile q and, with batch norm, the momentum of
    the running mean. The best architecture is then kept (Schirrmeister2017: four
-   two-block candidates; Liu2024: four single blocks; the other datasets keep one
-   block).
+   two-block candidates; Liu2024: four single-block candidates; the other datasets have
+   one candidate).
 2. Study (mi_spdnet_bn). Every arm, centralised or federated, personalised or not, gets
    the same tuning (learning rate x batch size) with these settings fixed.
 
@@ -59,9 +59,10 @@ FINAL_SEEDS = tuple(range(101, 111))
 # not tuned), the largest batch an extension may reach (about the smallest client
 # training set), and the candidate architectures (block dimensions). The single blocks are
 # those of rfl/data/registry.py (PhysionetMI: 16, as the other 64-channel dataset).
-# Schirrmeister2017 (128 channels) tries two blocks. Liu2024 (29 channels, about 30
-# training trials per subject) has no value from earlier papers: four single blocks
-# compete, and the batches stay below the client training set.
+# Schirrmeister2017 (128 channels) tries two blocks. Liu2024 (29 channels, 30 training
+# trials per subject) has no value from earlier papers: four single-block candidates
+# compete (d = 16, 12, 20, 8). Its batch of 32 is a full batch on every client, as 64
+# nearly is for PhysionetMI.
 STUDY = {
     "BNCI2014_001": {"batches": [64, 32, 128], "batch_max": 256, "architectures": ["16"]},
     "Weibo2014": {"batches": [64, 32, 128], "batch_max": 256, "architectures": ["20"]},

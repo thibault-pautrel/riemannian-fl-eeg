@@ -426,3 +426,28 @@ def test_loader_reads_the_cache(fake_moabb, tmp_path, monkeypatch):
     monkeypatch.setenv("RFL_DATA_CACHE", "off")
     load_moabb_dataset("Cho2017", [1], resample=64.0, verbose=False)
     assert len(list(tmp_path.glob("rfl-cache/Cho2017/*"))) == 2  # nothing written
+
+
+def test_liu2024_split_is_stratified_by_subject_and_label_the_others_by_label():
+    from rfl.data.data_utils import create_splits, split_indices, split_strata
+    rng = np.random.default_rng(0)
+    subj = np.repeat(np.arange(1, 51), 40)
+    y = np.tile(np.repeat([0, 1], 20), 50)
+    strata = split_strata("Liu2024", y, subj)
+    for seed in (101, 105, 107):
+        tr, va, te = split_indices(y, 0.10, 0.15, seed, strata)
+        for s in range(1, 51):
+            own = subj == s
+            for c in (0, 1):
+                sel = own & (y == c)
+                # 2 and 3 per class, one more for a few (rounding of the sizes)
+                assert np.isin(np.flatnonzero(sel), va).sum() in (2, 3)
+                assert np.isin(np.flatnonzero(sel), te).sum() in (3, 4)
+    # Other datasets: the label only, the split of before.
+    assert np.array_equal(split_strata("Cho2017", y, subj), y)
+    import pandas as pd
+    X = rng.normal(size=(len(y), 2, 3))
+    meta = pd.DataFrame({"subject": subj})
+    out = create_splits(X, y, meta, "random", 0.10, 0.15, 7, verbose=False, strata=strata)
+    tr, va, te = split_indices(y, 0.10, 0.15, 7, strata)
+    assert np.array_equal(out["test"][0], X[np.sort(te)])     # the same split
