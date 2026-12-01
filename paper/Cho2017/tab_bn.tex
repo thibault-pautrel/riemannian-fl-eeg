@@ -1,0 +1,17 @@
+\begin{tabular}{llcc}
+\toprule
+ & & \multicolumn{2}{c}{SPDNet} \\
+\cmidrule(lr){3-4}
+Clients & Head & BN (FedBN) & shared BN \\
+\midrule
+subject & Local & $\mathbf{66.3} \pm 0.8$ & -- \\
+ & FedPer & $\mathbf{68.1} \pm 1.1$ & $61.4 \pm 2.0$ \\
+ & Shared head & $\mathbf{65.3} \pm 0.7$ & $61.3 \pm 1.8$ \\
+\midrule
+IID & Local & $\mathbf{51.7} \pm 1.4$ & -- \\
+ & FedPer & $53.3 \pm 1.4$ & $\mathbf{53.8} \pm 1.4$ \\
+ & Shared head & $64.7 \pm 0.7$ & $\mathbf{65.5} \pm 1.1$ \\
+\midrule
+-- & Centralised & $\mathbf{64.6} \pm 0.9$ & -- \\
+\bottomrule
+\end{tabular}
