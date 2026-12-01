@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 # Defaults of the cross-subject fields, left out of to_dict (see there).
 TARGET_DEFAULTS = {"target_subjects": [], "target_role": "adapt", "target_ns": [],
                    "target_group_size": 1, "val_subjects": []}
+# The settings of adaptive clipping: in to_dict exactly when it is on.
+ADAPTIVE_CLIP = ("dp_clip_quantile", "dp_clip_lr", "dp_clip_budget")
 # Fields added later, left out of to_dict at these defaults for the same reason.
 LATER_DEFAULTS = {**TARGET_DEFAULTS, "spdnet_reeig_percentile_2": None,
                   "spdnet_input_batch_norm": False, "fl_bn_per_subject": False,
@@ -463,6 +465,11 @@ class ExperimentConfig:
         for key, default in LATER_DEFAULTS.items():
             if d.get(key) == default:
                 d.pop(key, None)
+        if d.get("dp_adaptive_clip"):        # its settings, whatever their values
+            d.update({k: getattr(self, k) for k in ADAPTIVE_CLIP})
+        else:
+            for k in ADAPTIVE_CLIP:
+                d.pop(k, None)
         return d
 
     def get(self, key: str, default: Any = None) -> Any:

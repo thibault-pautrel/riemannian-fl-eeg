@@ -147,16 +147,18 @@ Does a model trained on some subjects generalise to a subject that training neve
   leave one subject out for BNCI2014_001 and Weibo2014, one of 10 groups for
   PhysionetMI, Cho2017 and Liu2024
   (`python -m rfl.experiments.cross_subject folds --dataset <name>`).
-- Validation subjects. In fold k, the targets of fold k + 1 are held out of the
-  sources. Every epoch or round, the model a new subject would receive is scored on all
+- Validation subjects. In fold k, the targets of fold k + 1 (of folds k + 1 and k + 2
+  with one subject per fold) are held out of the sources. Every epoch or round, the model a new subject would receive is scored on all
   their trials without labels: batch-norm statistics recomputed on each subject, then
   the shared head, or a linear probe on half of the subject's trials for a model
   without shared head (FedPer). The mean over these subjects replaces the validation of
   the sources: it drives the schedule, early stopping, the reported round and every
-  hyperparameter choice. TS+LR chooses its C on them too.
+  hyperparameter choice. TS+LR chooses its C on them too. The criterion differs between
+  arms with and without shared head (zero-shot, probe): it selects within an arm.
 - Nested tuning. Every fold is calibrated and tuned on its own validation subjects, and
   its ReEig floors leave out its targets and validation subjects. No choice of a fold
-  depends on its targets.
+  depends on its targets, except the BiMap dimension, taken from the batch-norm study
+  (for Liu2024, its within-subject calibration on every subject).
 - Targets. The split is that of the within-subject runs, then the targets are set
   apart. A target keeps its training and validation trials as a calibration pool, and
   its test trials as a test set common to every arm and every N. Its N labeled trials

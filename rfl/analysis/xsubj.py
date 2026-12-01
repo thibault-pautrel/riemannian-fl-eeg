@@ -48,9 +48,11 @@ Holm within each network, comparison and N. The subjects of a fold share their t
 models: the tests also give the share of folds whose mean difference is positive. With
 9 or 10 targets the smallest exact p-value is 2 / 2^9 or 2 / 2^10.
 
-Writes to --out: xsubj_long.csv, xsubj_summary.csv, xsubj_tests.csv, tab_xsubj_N<n>.tex
-(rows the source arms, columns the adaptations), tab_xsubj_tests.tex and fig_xsubj.tex
-(accuracy against N at the primary adaptation, one panel per network and source).
+Writes to --out: xsubj_long.csv, xsubj_summary.csv, xsubj_tests.csv (one test per row),
+tab_xsubj_N<n>.tex (rows the source arms, columns the adaptations), tab_xsubj_tests.tex
+(per network and comparison: median difference and significant tests, per N) and
+fig_xsubj.tex (accuracy against N at the primary adaptation, one panel per network and
+source).
 """
 
 from __future__ import annotations
@@ -77,6 +79,9 @@ SOURCES = {"central": "Centralised", "pooled": "Pooled, BN per subject",
 STATS_ORDER = ["none", "pool", "client", "labeled", ""]
 HEADS = {"shared": "as trained", "shared_ft": "refitted", "local": "new",
          "scratch": "from scratch", "pooled": "sources", "pooled_plus": "sources + target"}
+# The TS+LR heads in the columns of the networks: the source model as trained, refitted
+# with the target's trials, or a model of the target alone.
+TSLR_COLUMN = {"pooled": "shared", "pooled_plus": "shared_ft", "local": "local"}
 FAMILIES = ["recalibration", "new head", "stats", "input", "train", "k", "norm",
             "pooled", "central", "scratch"]
 COLOURS = {"rflBn": "2A78D6", "rflInbn": "1BAF7A", "rflShBn": "8E44AD",
@@ -261,7 +266,7 @@ def paired_tests(rec: pd.DataFrame, min_pairs: int = 6) -> pd.DataFrame:
             except ValueError:                     # every difference is zero
                 p = 1.0
         rows.append({"family": family, **{x: a[x] for x in KEY + ["n"]},
-                     "vs": "/".join(str(b[x]) for x in KEY
+                     "vs": "/".join(HEADS.get(b[x], str(b[x])) for x in KEY
                                     if b[x] != a[x] and b[x] not in ("", "-")),
                      "n_subjects": len(common),
                      "mean_diff": float(d.mean()) if len(d) else math.nan,
@@ -306,14 +311,22 @@ def _arm_order(r) -> tuple:
 
 def tables(s: pd.DataFrame) -> Dict[int, List[str]]:
     """N -> one tabular: rows the source arms by network, columns the adaptations
-    (statistics / head), mean $\\pm$ standard error over the subjects."""
+    (statistics / head), mean $\\pm$ standard error over the subjects. For N > 0, the
+    new head under every statistics and the other heads under the statistics of the
+    labeled trials (every adaptation in xsubj_summary.csv)."""
     out = {}
     heads = list(HEADS)
     for n, g in s.groupby("n"):
-        g = g.assign(adapt=[f"{r.stats} / {HEADS[r.head]}" if r.stats else HEADS[r.head]
-                            for r in g.itertuples()],
-                     order=[(STATS_ORDER.index(r.stats), heads.index(r.head))
-                            for r in g.itertuples()])
+        col = [TSLR_COLUMN.get(r.head, r.head) if r.model == "tslr" else r.head
+               for r in g.itertuples()]
+        if n > 0:     # the new head under every statistics, the others under 'labeled'
+            keep = [c in ("local", "scratch") or r.stats == "labeled"
+                    for r, c in zip(g.itertuples(), col)]
+            g, col = g[keep], [c for c, k in zip(col, keep) if k]
+        g = g.assign(adapt=[f"{r.stats} / {HEADS[c]}" if r.stats else HEADS[c]
+                            for r, c in zip(g.itertuples(), col)],
+                     order=[(STATS_ORDER.index(r.stats), heads.index(c))
+                            for r, c in zip(g.itertuples(), col)])
         cols = list(dict.fromkeys(g.sort_values("order").adapt))
         best = g.groupby("adapt")["mean"].max()
         arms = sorted({tuple(r[x] for x in ARM) for _, r in g.iterrows()},
@@ -345,18 +358,21 @@ def tables(s: pd.DataFrame) -> Dict[int, List[str]]:
 
 
 def tests_table(t: pd.DataFrame) -> List[str]:
-    """One row per test: network, comparison, arm, adaptation, N, mean difference, win
-    rate, share of folds improved and Holm-adjusted p-value."""
-    lines = ["\\begin{tabular}{lllllcrrrr}", "\\toprule",
-             "Net. & Comparison & Arm & Stats & Head & N & $\\Delta$ (pp) & win & folds & "
-             "$p_\\mathrm{Holm}$ \\\\", "\\midrule"]
-    for r in t.to_dict("records"):
-        p = "--" if not np.isfinite(r["p_holm"]) else (
-            f"\\textbf{{{r['p_holm']:.3f}}}" if r["p_holm"] < 0.05 else f"{r['p_holm']:.3f}")
-        lines.append(f"{MODELS[r['model']]} & {r['family']} (vs {r['vs']}) & "
-                     f"{arm_label(r)} & {r['stats']} & {HEADS.get(r['head'], r['head'])} & "
-                     f"{int(r['n'])} & {r['mean_diff']:+.1f} & {r['win_rate']:.2f} & "
-                     f"{r['folds_positive']:.2f} & {p} \\\\")
+    """Summary of the paired tests (one test per row in xsubj_tests.csv): rows network x
+    comparison, columns N, each cell the median difference over the tests of the family
+    (pp) and the number of tests significant after Holm out of the tests."""
+    ns = sorted(t.n.unique())
+    lines = ["\\begin{tabular}{ll" + "c" * len(ns) + "}", "\\toprule",
+             "Net. & Comparison & " + " & ".join(f"$N={int(n)}$" for n in ns)
+             + " \\\\", "\\midrule"]
+    for (m, fam), g in t.groupby(["model", "family"], sort=False):
+        cells = []
+        for n in ns:
+            d = g[g.n == n]
+            sig = int((d.p_holm < 0.05).sum())
+            cells.append("--" if d.empty else
+                         f"${d.mean_diff.median():+.1f}$ ({sig}/{len(d)})")
+        lines.append(f"{MODELS[m]} & {fam} & " + " & ".join(cells) + " \\\\")
     lines += ["\\bottomrule", "\\end{tabular}"]
     return lines
 
@@ -455,18 +471,23 @@ def captions(out: Path) -> Dict[str, str]:
                      "$N$ at the primary adaptation, mean and standard error over the "
                      "subjects.",
         "tab_xsubj_tests": "Cross-subject study, paired Wilcoxon tests on the target "
-                           "subjects (accuracy of a subject averaged over its seeds). "
-                           "$\\Delta$: mean difference; win: share of subjects improved; "
-                           "folds: share of folds improved; Holm correction within each "
-                           "network, comparison and $N$."}
+                           "subjects (accuracy of a subject averaged over its seeds), one "
+                           "test per arm and adaptation of each comparison (module "
+                           "docstring of rfl/analysis/xsubj.py): median of the mean "
+                           "differences (pp), and tests significant after Holm within each "
+                           "network, comparison and $N$ over the tests. Every test in "
+                           "xsubj\\_tests.csv."}
     for p in sorted(out.glob("tab_xsubj_N*.tex")):
         n = p.stem.rsplit("N", 1)[1]
         caps[p.stem] = (f"Cross-subject study, $N = {n}$ labeled trials per class of the "
                         "target: test accuracy of the target subjects (\\%), mean over "
                         "the subjects of their mean over the seeds $\\pm$ standard error "
                         "over the subjects. Columns: statistics given to the target / "
-                        "head (FedPer has no shared head). Best mean of each column in "
-                        "bold.")
+                        "head (FedPer has no shared head; TS+LR: the source model, "
+                        "refitted with the target's trials, or a model of the target "
+                        "alone). For $N > 0$: the new head under every statistics, the "
+                        "other heads under those of the labeled trials. Best mean of each "
+                        "column in bold.")
     return caps
 
 

@@ -464,6 +464,8 @@ class FLServer:
                     mode='min' if sel_min else 'max',
                 )
             per_client_lr.append(client_lr)
+            # Client-level DP: the local keys to restore if the training fails.
+            snapshot = client.local_state_dict() if self.client_dp else None
             try:
                 state_dict, metrics = client.train_local(
                     n_epochs=self.config.fl_local_epochs,
@@ -480,6 +482,7 @@ class FLServer:
                     raise
                 failed_training.append(len(client_state_dicts))
                 client.receive_global_model(self.global_state_dict)
+                client.load_local_state(snapshot)
                 state_dict = client.upload_state()
                 metrics = {'train_loss': float('nan'), 'train_acc': float('nan'),
                            'dp_local_steps': 0}
@@ -552,10 +555,11 @@ class FLServer:
             'round': round_num,
             'current_lr': current_lr,
             # No client trained when all are stopped (local-only mode): report zeros.
-            'avg_train_loss': float(np.mean(train_losses)) if train_losses else 0.0,
-            'std_train_loss': float(np.std(train_losses)) if train_losses else 0.0,
-            'avg_train_acc': float(np.mean(train_accs)) if train_accs else 0.0,
-            'std_train_acc': float(np.std(train_accs)) if train_accs else 0.0,
+            # nan* : a client whose training failed (client-level DP) reports NaN.
+            'avg_train_loss': float(np.nanmean(train_losses)) if train_losses else 0.0,
+            'std_train_loss': float(np.nanstd(train_losses)) if train_losses else 0.0,
+            'avg_train_acc': float(np.nanmean(train_accs)) if train_accs else 0.0,
+            'std_train_acc': float(np.nanstd(train_accs)) if train_accs else 0.0,
             'global_val_acc': global_val_acc,
             'global_val_f1': global_val_f1,
             'global_val_loss': global_val_loss,

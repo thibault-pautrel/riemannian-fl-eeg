@@ -6,7 +6,8 @@ leave one of 10 groups out for PhysionetMI, Cho2017 and Liu2024. A run of a fold
 its targets with --target-subjects and its validation subjects with --val-subjects
 (`fold_args`). Hyperparameters are chosen per fold on its validation subjects (nested
 cross-validation, rfl/experiments/plans/mi_xsubj_calib.py), so that no choice of a fold
-depends on its targets.
+depends on its targets. One exception: the BiMap dimension comes from the batch-norm
+study (registry value, or for Liu2024 its within-subject calibration on every subject).
 
 Split. The trials of every subject are split as in the within-subject protocol (the
 global stratified split of the run seed, rfl/data/data_utils.py:split_indices), then
@@ -22,7 +23,8 @@ seed): nested in N, and the same trials as the datasize runs of the same seed. T
 targets never enter training, validation, early stopping or model selection.
 
 Validation (`subject_validation`, --val-subjects). In each fold, the targets of the
-next fold (`validation_subjects`) are held out of the sources: they never train either.
+next fold, or of the next two with one subject per fold (`validation_subjects`), are
+held out of the sources: they never train either.
 Every epoch or round, the model a new subject would receive (`new_subject_model`) is
 scored on all their trials as at deployment without labels: batch-norm statistics
 recomputed on the subject's trials, then the shared head, or, for a model without
@@ -30,7 +32,9 @@ shared head (FedPer), a linear probe (a head fitted with C = PROBE_C on a strati
 of the subject's trials, scored on the other half). Loss, accuracy and F1 are averaged
 over these subjects and replace the validation metrics of the sources: they drive the
 schedule, early stopping, the reported epoch or round, and the selection of the
-hyperparameters. The sources keep their validation trials, unused for selection.
+hyperparameters. The sources keep their validation trials, unused for selection. The
+criterion thus differs between arms with and without shared head (zero-shot accuracy,
+probe accuracy): it selects within an arm, never between arms.
 
 Adaptation (`evaluate_targets`), after training, in the job that trained the model.
 The model given to a new subject (`new_subject_model`) is the reported model. Its
@@ -82,6 +86,7 @@ import numpy as np
 
 ROLES = ("adapt", "local")
 MAX_FOLDS = 10
+VAL_MIN = 2                    # validation subjects per fold, at least
 # The datasets of the protocol.
 DATASETS = ("BNCI2014_001", "Weibo2014", "PhysionetMI", "Cho2017", "Liu2024")
 # Calibration trials per class of the targets. PhysionetMI has about 19 trials per
@@ -163,8 +168,8 @@ def validate(config) -> None:
             raise ValueError("with target_role 'adapt', the targets get their N trials "
                              "from target_ns: train_trials_per_class would reduce the "
                              "sources")
-        if (ns and getattr(config, "fl_fedbn", False) and config.spdnet_use_batch_norm
-                and config.model_type.lower() == "spdnet"):
+        if ((ns or held) and getattr(config, "fl_fedbn", False)
+                and config.spdnet_use_batch_norm and config.model_type.lower() == "spdnet"):
             from rfl.models.spd_batchnorm import SHARED_MEAN_TYPES
             if config.spdnet_bn_mean_type not in SHARED_MEAN_TYPES:
                 raise ValueError("a new subject combines the FedBN layers of the clients: "
@@ -239,10 +244,12 @@ class Target:
 
 @dataclass
 class Held:
-    """All the trials of one validation subject (module docstring, Validation)."""
+    """All the trials of one validation subject (module docstring, Validation), with
+    their dataset once built (`subject_validation`)."""
     subject: int
     X: np.ndarray
     y: np.ndarray
+    ds: Any = None
 
 
 def split_held(X_all: np.ndarray, y_all: np.ndarray, subject_of: np.ndarray,
@@ -548,7 +555,9 @@ def subject_validation(model, held: Sequence[Held], config, device,
     b = model.classifier.bias.detach().double().cpu().numpy()
     loss, acc, f1 = [], [], []
     for h in held:
-        ds = _dataset(config, h.X, h.y)
+        if h.ds is None:                 # the covariances, computed once
+            h.ds = _dataset(config, h.X, h.y)
+        ds = h.ds
         m = recalibrated(model, ds, device) if has_bn else copy.deepcopy(model)
         F, y = features(m, ds, device), np.asarray(h.y)
         if not shared_head:              # linear probe: fit on one half, score the other
@@ -662,9 +671,13 @@ def tslr_validation(X_src: np.ndarray, y_src: np.ndarray, C: float,
 #  Plan building blocks (rfl/experiments/plans/mi_xsubj*.py)
 # --------------------------------------------------------------------------- #
 def validation_subjects(dataset: str, fold: int) -> List[int]:
-    """The validation subjects of a fold: the targets of the next fold."""
-    f = folds(dataset)
-    return f[(fold + 1) % len(f)]
+    """The validation subjects of a fold: the targets of the next folds, as many folds
+    as it takes to reach VAL_MIN subjects (one fold of groups, two of single subjects)."""
+    f, out, j = folds(dataset), [], fold
+    while len(out) < VAL_MIN:
+        j = (j + 1) % len(f)
+        out += f[j]
+    return out
 
 
 def fold_args(dataset: str, fold: int, floors: bool) -> Tuple[str, ...]:

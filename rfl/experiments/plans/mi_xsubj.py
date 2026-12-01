@@ -7,13 +7,15 @@ cross_subject.py), shared by the SPDNet, EEGNet and TS+LR chains:
 
     folds        every subject is a target once: leave one subject out (BNCI2014_001,
                  Weibo2014) or one of 10 groups of consecutive subjects
-    validation   in fold k, the targets of fold k + 1 are held out of the sources. Every
-                 epoch or round, the model a new subject would receive is scored on
-                 them, without labels (statistics recomputed on the subject, shared head
-                 or linear probe). This score drives the schedule, early stopping, the
-                 reported epoch or round, and the choice of every hyperparameter
+    validation   in fold k, the targets of fold k + 1 (k + 1 and k + 2 with one subject
+                 per fold) are held out of the sources. Every epoch or round, the model
+                 a new subject would receive is scored on them, without labels
+                 (statistics recomputed on the subject, shared head or linear probe).
+                 This score drives the schedule, early stopping, the reported epoch or
+                 round, and the choice of every hyperparameter
     tuning       nested: every fold is calibrated (mi_xsubj_calib) and tuned on its own
                  validation subjects, so no choice of a fold depends on its targets
+                 (the BiMap dimension comes from the batch-norm study)
     floors       ReEig floors of each fold without its targets and validation subjects
     targets      after training, the reported model is adapted to each target for every
                  N of cross_subject.NS (evaluate_targets) and scored on its test trials
@@ -33,8 +35,8 @@ Arms of fold k (FedBN unless said otherwise):
     K  1, and 5 from 30 subjects on (at most K consecutive subjects per source client)
 
 With per-subject statistics (--bn-per-subject) a step of about B trials takes
-sub-batches of at least 8 trials from distinct subjects, each normalised with its own
-statistics. Every source arm sets its running statistics
+sub-batches of about max(8, B / s) trials from distinct subjects (s per client), each
+normalised with its own statistics. Every source arm sets its running statistics
 exactly after training (--bn-recalibrate). The targets of a fold form new clients of
 about TARGET_K = 5 subjects (--target-group-size), whatever K: the adaptation gives a
 target the statistics of the sources ('none'), of its own trials ('pool'), of its new

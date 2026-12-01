@@ -273,16 +273,31 @@ def test_a_failed_local_training_is_a_zero_update_under_client_dp(monkeypatch, t
 
     def failing(self, *a, **kw):
         if self.client_id == 0:
+            with torch.no_grad():           # what a failed training leaves behind
+                for k, v in self.local_model.state_dict().items():
+                    if "batch_norm" in k and v.is_floating_point():
+                        v.fill_(float("nan"))
             raise torch.linalg.LinAlgError("eigh failed")
         return real(self, *a, **kw)
     monkeypatch.setattr(FLClient, "train_local", failing)
     out = tmp_path / "run"
     main(["--synthetic-clients", str(path), "--model", "spdnet", "--hidden-dim", "4",
-          "--rounds", "2", "--batch-size", "8", "--learning-rate", "0.05", "--device",
-          "cpu", "--dp-enabled", "--dp-level", "client", "--secure-aggregation",
-          "--dp-target-eps", "8", "--save-dir", str(out)])
-    h = json.loads((out / "fl_results.json").read_text())["round_history"]
-    assert h["dp_lift_failed"] == [0.25, 0.25]
+          "--use-batch-norm", "--rounds", "2", "--batch-size", "8", "--learning-rate",
+          "0.05", "--device", "cpu", "--dp-enabled", "--dp-level", "client",
+          "--secure-aggregation", "--dp-target-eps", "8", "--save-dir", str(out)])
+    r = json.loads((out / "fl_results.json").read_text())
+    h = r["round_history"]
+    assert not r.get("diverged") and h["dp_lift_failed"] == [0.25, 0.25]
+    assert all(np.isfinite(h["avg_train_loss"]))
+
+
+def test_adaptive_clipping_settings_enter_the_hash_only_when_it_is_on():
+    from rfl.federated.fl_config import FLConfig
+    off = FLConfig(model_type="spdnet", dp_enabled=True, dp_level="client").to_dict()
+    assert not {"dp_clip_lr", "dp_clip_budget", "dp_clip_quantile"} & set(off)
+    on = FLConfig(model_type="spdnet", dp_enabled=True, dp_level="client",
+                  dp_secure_aggregation=True, dp_adaptive_clip=True).to_dict()
+    assert on["dp_clip_lr"] == 0.1 and on["dp_clip_budget"] == 0.2
 
 
 def test_federated_run_with_adaptive_clipping(tmp_path):

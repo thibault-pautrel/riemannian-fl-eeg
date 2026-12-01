@@ -10,8 +10,8 @@ Some state never leaves the client:
   uploaded state dict, so each client keeps its own head.
 * With `config.fl_bn_per_subject`, the running statistics of the normalisation layers
   are kept per subject of the client (domain-specific batch norm, Kobler et al.,
-  NeurIPS 2022). As there, a training step of about B trials takes sub-batches of at
-  least SUB_MIN trials (or B / s for s subjects) from distinct subjects of the client,
+  NeurIPS 2022). As there, a training step of about B trials takes sub-batches of
+  about max(SUB_MIN, B / s) trials (s subjects) from distinct subjects of the client,
   normalises each sub-batch with the statistics of its subject (and updates them), and
   makes one optimiser step on the loss of the whole batch (`train_steps`). Evaluation uses the statistics of the subject of each trial.
   The trainable parameters (SPD bias, head) stay per client.
@@ -328,12 +328,14 @@ class FLClient:
 
         Without per-subject statistics, one part per step: a batch of the shuffled
         training DataLoader (subject None). With them (module docstring), each
-        subject's trials are shuffled and cut into runs of b trials, a last run of one
-        trial joining the one before, with b = max(min(SUB_MIN, B), round(B / s)) for s
-        subjects. A step takes one run from each of D = max(1, round(B / b)) distinct
-        subjects, drawn at random among those with runs left, so a step holds about B
-        trials and each trial is seen once per epoch. A subject with fewer than two
-        training trials is left out (a batch norm needs two matrices).
+        subject's trials are shuffled and cut into runs of b trials, a last run shorter
+        than min(SUB_MIN, b) joining the one before, with
+        b = max(min(SUB_MIN, B), round(B / s)) for s subjects. The epoch is a series of
+        passes: each pass takes one run of every subject with runs left, in random
+        order, and splits them into balanced steps of about D = max(1, round(B / b))
+        subjects. A step thus holds about B trials of distinct subjects, and each trial
+        is seen once per epoch. A subject with fewer than two training trials is left
+        out (a batch norm needs two matrices).
         """
         if not self.per_subject:
             for x, y in self.train_loader:
@@ -348,7 +350,7 @@ class FLClient:
         for s in subs:
             order = torch.randperm(len(self._subject_data[s]['train'])).tolist()
             cut = [order[i:i + b] for i in range(0, len(order), b)]
-            if len(cut) > 1 and len(cut[-1]) < 2:
+            if len(cut) > 1 and len(cut[-1]) < min(SUB_MIN, b):
                 cut[-2] += cut.pop()
             runs[s] = cut
         while True:
@@ -356,9 +358,10 @@ class FLClient:
             if not left:
                 return
             left = [left[i] for i in torch.randperm(len(left)).tolist()]
-            for i in range(0, len(left), D):
+            n_steps = -(-len(left) // D)
+            for group in (left[i::n_steps] for i in range(n_steps)):
                 step = []
-                for s in left[i:i + D]:
+                for s in group:
                     ds = self._subject_data[s]['train']
                     x, y = default_collate([ds[j] for j in runs[s].pop(0)])
                     step.append((s, x, y))
@@ -371,7 +374,7 @@ class FLClient:
 
         from rfl.models.bn_recalibration import recalibrate
         for sub, data in self._subject_data.items():
-            if len(data['train']) == 0:
+            if len(data['train']) < 2:             # never trained (train_steps)
                 continue
             self.use_subject(sub)
             recalibrate(self.local_model, DataLoader(data['train'], batch_size=256), device)
@@ -384,7 +387,7 @@ class FLClient:
             return [(self.local_model.state_dict(), 1.0)]
         out = []
         for sub, data in self._subject_data.items():
-            if len(data['train']) == 0:            # statistics never estimated
+            if len(data['train']) < 2:             # never trained (train_steps)
                 continue
             self.use_subject(sub)
             out.append(({k: v.clone() for k, v in self.local_model.state_dict().items()},
