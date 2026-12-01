@@ -836,6 +836,5 @@
 \addlegendimage{black!70, thick, dashed}
 \addlegendentry{shared BN}
 \end{groupplot}
-\path (group c1r1.outer south) -- (group c1r1.outer south)
-  node[midway, anchor=north, yshift=-3pt] {\pgfplotslegendfromname{bnroundslegend}};
+\node[anchor=north, yshift=-3pt] at (current bounding box.south) {\pgfplotslegendfromname{bnroundslegend}};
 \end{tikzpicture}

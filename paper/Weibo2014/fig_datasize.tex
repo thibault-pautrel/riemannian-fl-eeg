@@ -10,7 +10,7 @@
 \providecolor{rflFedper}{HTML}{1BAF7A}
 \begin{tikzpicture}
 \begin{groupplot}[
-  group style={group size=1 by 1, horizontal sep=1.6cm, vertical sep=1.9cm},
+  group style={group size=2 by 1, horizontal sep=1.6cm, vertical sep=1.9cm},
   width=0.47\linewidth, height=4.4cm,
   tick label style={font=\scriptsize}, label style={font=\small},
   title style={font=\small},
@@ -64,7 +64,42 @@
 \addlegendentry{BN (FedBN)}
 \addlegendimage{black!70, thick, dashed, mark=square*, mark options={solid}}
 \addlegendentry{shared BN}
+\nextgroupplot[title={EEGNet}, xlabel={trials per class and subject}, ylabel={test accuracy (\%)}, ymin=15, ymax=60, xtick={5,10,20,40,80}, xticklabels={5,10,20,40,all}, minor xtick={}, xmode=log, ymode=linear, xmin=3.84615, xmax=104]
+\addplot+[rflFedper, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,16.9618) += (0,0.571683) -= (0,0.571683)
+  (10,24.0837) += (0,1.12191) -= (0,1.12191)
+  (20,37.0025) += (0,0.383895) -= (0,0.383895)
+  (40,48.5094) += (0,0.456724) -= (0,0.456724)
+  (80,55.8625) += (0,0.761218) -= (0,0.761218)
+};
+\addplot+[rflFedper, thick, dashed, mark=square*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,16.9206) += (0,0.430497) -= (0,0.430497)
+  (10,19.686) += (0,0.931722) -= (0,0.931722)
+  (20,31.9568) += (0,0.931401) -= (0,0.931401)
+  (40,38.4041) += (0,0.718271) -= (0,0.718271)
+  (80,41.8947) += (0,0.919323) -= (0,0.919323)
+};
+\addplot+[rflLocal, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,18.5249) += (0,0.323927) -= (0,0.323927)
+  (10,24.432) += (0,0.525001) -= (0,0.525001)
+  (20,34.0757) += (0,0.653672) -= (0,0.653672)
+  (40,48.8639) += (0,0.523351) -= (0,0.523351)
+  (80,57.2569) += (0,0.483332) -= (0,0.483332)
+};
+\addplot+[rflShared, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,19.0711) += (0,0.958349) -= (0,0.958349)
+  (10,29.1166) += (0,0.992573) -= (0,0.992573)
+  (20,41.6262) += (0,0.91289) -= (0,0.91289)
+  (40,49.0211) += (0,0.920428) -= (0,0.920428)
+  (80,48.9623) += (0,0.746018) -= (0,0.746018)
+};
+\addplot+[rflShared, thick, dashed, mark=square*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,18.0731) += (0,0.742471) -= (0,0.742471)
+  (10,22.1815) += (0,1.71826) -= (0,1.71826)
+  (20,29.3535) += (0,0.522201) -= (0,0.522201)
+  (40,34.0043) += (0,0.715517) -= (0,0.715517)
+  (80,37.8402) += (0,0.791613) -= (0,0.791613)
+};
 \end{groupplot}
-\path (group c1r1.outer south) -- (group c1r1.outer south)
-  node[midway, anchor=north, yshift=-3pt] {\pgfplotslegendfromname{datasizelegend}};
+\node[anchor=north, yshift=-3pt] at (current bounding box.south) {\pgfplotslegendfromname{datasizelegend}};
 \end{tikzpicture}
