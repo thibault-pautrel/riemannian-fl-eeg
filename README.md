@@ -65,7 +65,7 @@ Lee2019_MI, Liu2024. One client per subject by default. Data go to `$MNE_DATA` (
 | `--input-batch-norm` | SPD batch norm on the input, before the first BiMap |
 | `--target-subjects S --target-ns 0 5` | inter-subject protocol: train without S, then adapt to S |
 | `--dp-enabled --dp-target-eps 10` | record-level differential privacy |
-| `--dp-enabled --dp-level client --secure-aggregation` | client-level differential privacy |
+| `--dp-enabled --dp-level client --secure-aggregation` | client-level differential privacy (`--dp-adaptive-clip`: C follows a quantile of the update norms) |
 
 Details in [docs/options.md](docs/options.md).
 

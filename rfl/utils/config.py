@@ -24,7 +24,9 @@ TARGET_DEFAULTS = {"target_subjects": [], "target_role": "adapt", "target_ns": [
 # Fields added later, left out of to_dict at these defaults for the same reason.
 LATER_DEFAULTS = {**TARGET_DEFAULTS, "spdnet_reeig_percentile_2": None,
                   "spdnet_input_batch_norm": False, "fl_bn_per_subject": False,
-                  "dp_level": "record", "dp_secure_aggregation": False}
+                  "dp_level": "record", "dp_secure_aggregation": False,
+                  "dp_adaptive_clip": False, "dp_clip_quantile": 0.5, "dp_clip_lr": 0.2,
+                  "dp_clip_budget": 0.1, "dp_sigma_bit": 0.0}
 
 
 @dataclass

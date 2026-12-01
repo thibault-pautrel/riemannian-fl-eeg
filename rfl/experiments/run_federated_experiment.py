@@ -651,6 +651,16 @@ def _build_arg_parser():
                    help="Client level: the server sees only the sum of the updates, so "
                         "each client adds sigma C / sqrt(k) instead of sigma C (same "
                         "guarantee).")
+    g.add_argument("--dp-adaptive-clip", action="store_true",
+                   help="Client level: C starts at --dp-clip-C and follows a quantile of "
+                        "the update norms (Andrew et al., 2021), at a share of the budget.")
+    g.add_argument("--dp-clip-quantile", type=float, default=0.5,
+                   help="Target share of the updates inside the ball.")
+    g.add_argument("--dp-clip-lr", type=float, default=0.2,
+                   help="Rate of the geometric update of C.")
+    g.add_argument("--dp-clip-budget", type=float, default=0.1,
+                   help="Share of the per-round privacy (mu_r^2) spent on the clipping "
+                        "bits.")
     g.add_argument("--dp-target-eps", type=float, default=10.0, help="Target epsilon.")
     g.add_argument("--dp-target-delta", type=float, default=1e-5)
     g.add_argument("--dp-clip-C", type=float, default=1.0,
@@ -827,6 +837,8 @@ def config_from_args(args) -> FLConfig:
         dp_enabled=args.dp_enabled,
         dp_level=args.dp_level,
         dp_secure_aggregation=args.secure_aggregation,
+        dp_adaptive_clip=args.dp_adaptive_clip, dp_clip_quantile=args.dp_clip_quantile,
+        dp_clip_lr=args.dp_clip_lr, dp_clip_budget=args.dp_clip_budget,
         dp_target_eps=args.dp_target_eps,
         dp_target_delta=args.dp_target_delta,
         dp_clip_C=args.dp_clip_C,

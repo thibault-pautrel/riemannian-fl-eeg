@@ -39,7 +39,8 @@ def _val_driven(a) -> bool:
 
 
 DP = ("dp_target_eps", "dp_target_delta", "dp_clip_C", "dp_accounting",
-      "dp_compare_prirfed", "dp_accountant_h", "dp_level", "secure_aggregation")
+      "dp_compare_prirfed", "dp_accountant_h", "dp_level", "secure_aggregation",
+      "dp_adaptive_clip", "dp_clip_quantile", "dp_clip_lr", "dp_clip_budget")
 BN = ("bn_type", "bn_mean_type", "bn_norm_and_bias_mode", "bn_position",
       "input_batch_norm")
 SPD = ("use_batch_norm", "hidden_dim", "epsilon", "hidden_dims", "epsilons",
@@ -83,8 +84,10 @@ RULES: List[Rule] = [
     (FEDERATION, lambda a: not a.local_only,
      "has no effect with --local-only (nothing is aggregated)"),
     (("local_head_mode",), lambda a: a.local_fc, "only acts with --local-fc"),
-    (("secure_aggregation",), lambda a: a.dp_level == "client",
+    (("secure_aggregation", "dp_adaptive_clip"), lambda a: a.dp_level == "client",
      "only acts with --dp-level client"),
+    (("dp_clip_quantile", "dp_clip_lr", "dp_clip_budget"),
+     lambda a: a.dp_adaptive_clip, "only acts with --dp-adaptive-clip"),
     (("dp_accountant_h", "dp_accounting", "dp_compare_prirfed"),
      lambda a: a.dp_level == "record", "only acts with --dp-level record"),
     (("bn_per_subject",), lambda a: a.subjects_per_client > 1,
@@ -249,6 +252,8 @@ FIELD_FLAGS = {
     "fl_client_fraction": "--client-fraction", "fl_rounds": "--rounds",
     "fl_bn_per_subject": "--bn-per-subject", "dp_level": "--dp-level",
     "dp_secure_aggregation": "--secure-aggregation",
+    "dp_adaptive_clip": "--dp-adaptive-clip", "dp_clip_quantile": "--dp-clip-quantile",
+    "dp_clip_lr": "--dp-clip-lr", "dp_clip_budget": "--dp-clip-budget",
     "fl_weight_by_samples": "--weight-by-samples",
     "target_group_size": "--target-group-size",
     "fl_local_epochs": "--local-epochs", "freeze_trunk": "--freeze-trunk",

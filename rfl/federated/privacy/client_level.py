@@ -48,6 +48,19 @@ could face, N <= T: the budget records that bound too (eps_any_schedule), the co
 of the record-level accountant. No amplification by client sampling is claimed: the
 server draws and sees the participants.
 
+Adaptive clipping (`FLConfig.dp_adaptive_clip`, Andrew et al., NeurIPS 2021). C follows
+a target quantile gamma of the update norms. In round t each participant also releases
+the bit b_i = 1[||lift_i|| <= C_t], with Gaussian noise (std sigma_b, or sigma_b / sqrt(k)
+under secure aggregation, as for the update). The server forms the noisy share
+b~ = (sum_i b_i + noise) / k and sets C_{t+1} = C_t exp(-eta (b~ - gamma)): C shrinks when
+more than a share gamma of the updates fit in the ball. C_t is a post-processing of the
+noisy bits. Per round of a client: the update is (2/sigma)-GDP and the bit (sensitivity 1
+under substitution) (1/sigma_b)-GDP, so the round is mu_r-GDP with
+mu_r^2 = 4/sigma^2 + 1/sigma_b^2. A share rho of mu_r^2 (`dp_clip_budget`) goes to the
+bit: sigma = 2 / (sqrt(1 - rho) mu_r), sigma_b = 1 / (sqrt(rho) mu_r). The noise on the
+share b~ has std sigma_b / k with secure aggregation and sigma_b / sqrt(k) without: with
+a few tens of clients only the first keeps C stable (budget: bit_noise_std).
+
 Simulation, not deployment. The noise comes from a generator seeded by the run seed,
 which the result file records: anyone with the file can replay it. A deployment needs a
 cryptographic generator on each client. Secure aggregation is idealised: continuous
@@ -83,7 +96,8 @@ from rfl.training.divergence import DIVERGENCE_ERRORS
 logger = logging.getLogger(__name__)
 
 __all__ = ["draw_participants", "participation_counts", "round_mu", "epsilon_of_mu",
-           "calibrate_sigma", "setup_client_dp", "private_aggregate", "noise_std"]
+           "calibrate_sigma", "setup_client_dp", "private_aggregate", "update_clip",
+           "noise_std"]
 
 
 # --------------------------------------------------------------------------- #
@@ -114,9 +128,12 @@ def participation_counts(n_clients: int, fraction: float, rounds: int,
 # --------------------------------------------------------------------------- #
 #  Accounting
 # --------------------------------------------------------------------------- #
-def round_mu(sigma: float) -> float:
-    """GDP parameter of one round of one client: sensitivity 2C over noise sigma C."""
-    return float("inf") if sigma <= 0 else 2.0 / float(sigma)
+def round_mu(sigma: float, sigma_bit: Optional[float] = None) -> float:
+    """GDP parameter of one round of one client: the update (sensitivity 2C, noise
+    sigma C), and with adaptive clipping the bit (sensitivity 1, noise sigma_bit)."""
+    if sigma <= 0 or (sigma_bit is not None and sigma_bit <= 0):
+        return float("inf")
+    return math.sqrt(4.0 / sigma ** 2 + (1.0 / sigma_bit ** 2 if sigma_bit else 0.0))
 
 
 def epsilon_of_mu(mu: float, delta: float) -> float:
@@ -131,13 +148,18 @@ def epsilon_of_mu(mu: float, delta: float) -> float:
     return float(brentq(lambda e: gaussian_profile(e, mu) - delta, 0.0, hi, xtol=1e-12))
 
 
-def calibrate_sigma(target_eps: float, target_delta: float,
-                    n_rounds: int) -> Tuple[float, float]:
-    """(sigma, mu): the noise multiplier for which a client of n_rounds rounds is
-    mu-GDP with delta_{G_mu}(target_eps) = target_delta."""
+def calibrate_sigma(target_eps: float, target_delta: float, n_rounds: int,
+                    bit_share: float = 0.0) -> Tuple[float, Optional[float], float]:
+    """(sigma, sigma_bit, mu): the noise multipliers for which a client of n_rounds
+    rounds is mu-GDP with delta_{G_mu}(target_eps) = target_delta. A share `bit_share`
+    of mu_r^2 goes to the clipping bit (adaptive clipping), else sigma_bit is None."""
     mu = float(brentq(lambda m: gaussian_profile(target_eps, m) - target_delta,
                       1e-8, 1e3, xtol=1e-12))
-    return 2.0 * math.sqrt(max(1, int(n_rounds))) / mu, mu
+    mu_r = mu / math.sqrt(max(1, int(n_rounds)))
+    if not bit_share:
+        return 2.0 / mu_r, None, mu
+    return (2.0 / (math.sqrt(1.0 - bit_share) * mu_r), 1.0 / (math.sqrt(bit_share) * mu_r),
+            mu)
 
 
 def setup_client_dp(config: Any, n_clients: int, verbose: bool = True) -> Dict[str, Any]:
@@ -146,16 +168,24 @@ def setup_client_dp(config: Any, n_clients: int, verbose: bool = True) -> Dict[s
     counts = participation_counts(n_clients, config.fl_client_fraction,
                                   config.fl_rounds, config.seed)
     n_max = int(counts.max())
-    sigma, mu = calibrate_sigma(float(config.dp_target_eps),
-                                float(config.dp_target_delta), n_max)
+    adaptive = bool(getattr(config, "dp_adaptive_clip", False))
+    sigma, sigma_bit, mu = calibrate_sigma(
+        float(config.dp_target_eps), float(config.dp_target_delta), n_max,
+        float(config.dp_clip_budget) if adaptive else 0.0)
     config.dp_sigma = sigma
-    eps = epsilon_of_mu(mu, float(config.dp_target_delta))
-    eps_any = epsilon_of_mu(2.0 * math.sqrt(int(config.fl_rounds)) / sigma,
+    config.dp_sigma_bit = sigma_bit or 0.0
+    mu_r = round_mu(sigma, sigma_bit)
+    eps = epsilon_of_mu(mu_r * math.sqrt(n_max), float(config.dp_target_delta))
+    eps_any = epsilon_of_mu(mu_r * math.sqrt(int(config.fl_rounds)),
                             float(config.dp_target_delta))
+    k = max(1, math.ceil(n_clients * float(config.fl_client_fraction)))
     budget = {
         "dp_enabled": True, "level": "client",
         "secure_aggregation": bool(config.dp_secure_aggregation),
-        "C": float(config.dp_clip_C), "sigma": sigma, "mu_round": round_mu(sigma),
+        "C": float(config.dp_clip_C), "sigma": sigma, "mu_round": mu_r,
+        "adaptive_clip": adaptive, "sigma_bit": sigma_bit,
+        "bit_noise_std": (sigma_bit / (k if config.dp_secure_aggregation
+                                       else math.sqrt(k))) if sigma_bit else None,
         "mu": mu, "n_clients": int(n_clients), "client_fraction":
             float(config.fl_client_fraction), "T": int(config.fl_rounds),
         "rounds_per_client_max": n_max,
@@ -165,10 +195,12 @@ def setup_client_dp(config: Any, n_clients: int, verbose: bool = True) -> Dict[s
         "accounting": (
             "client-level GDP, substitution of one client's dataset; per round of the "
             "client a Gaussian mechanism of sensitivity 2C and noise sigma C (on the "
-            "upload, or on the sum under secure aggregation), so 2/sigma-GDP; exact "
-            "composition over the N_max rounds of the most frequent client, "
-            "mu = 2 sqrt(N_max) / sigma. The schedule is public: no amplification by "
-            "client sampling. Keys that stay on the client are not released."),
+            "upload, or on the sum under secure aggregation), so 2/sigma-GDP, and with "
+            "adaptive clipping the clipping bit (sensitivity 1, noise sigma_bit), "
+            "mu_r^2 = 4/sigma^2 + 1/sigma_bit^2; exact composition over the N_max rounds "
+            "of the most frequent client, mu = sqrt(N_max) mu_r. The schedule is public: "
+            "no amplification by client sampling. Keys that stay on the client are not "
+            "released."),
     }
     if verbose:
         logger.info(f"[DP] client level: C={budget['C']:.4g} sigma={sigma:.4g} "
@@ -199,9 +231,11 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
         fedbn: the normalisation keys stay on the clients.
 
     Returns:
-        (aggregated state dict, diagnostics: dp_clip_frac, the share of clipped
-        updates, dp_update_norm, the median norm before clipping, and dp_lift_failed,
-        the share of clients whose inverse map was not defined).
+        (aggregated state dict, diagnostics, number of updates inside the ball). The
+        diagnostics are dp_clip_frac, the share of clipped updates, dp_update_norm, the
+        median norm before clipping, and dp_lift_failed, the share of clients whose
+        update was not defined. The count is raw: only `update_clip` may read it, with
+        its noise.
     """
     from rfl.federated.aggregation import identify_batchnorm_keys
     stiefel = set(client_stiefel[0]) if client_stiefel else set()
@@ -269,10 +303,22 @@ def private_aggregate(rule, global_state: Dict[str, torch.Tensor],
     diag = {"dp_clip_frac": float(np.mean([n > C for n in norms])),
             "dp_update_norm": float(np.median(norms)),
             "dp_lift_failed": failed / k_clients}
-    return agg, diag
+    return agg, diag, int(sum(n <= C for n in norms))
 
 
-def noise_std(config: Any, n_participants: int) -> float:
-    """Std of the noise one client adds (module docstring, Noise)."""
-    s = float(config.dp_sigma) * float(config.dp_clip_C)
+def update_clip(C: float, n_inside: int, k: int, config: Any,
+                generator: torch.Generator) -> Tuple[float, float]:
+    """(C of the next round, noisy share of updates inside the ball): the geometric
+    update of adaptive clipping (module docstring)."""
+    s = float(config.dp_sigma_bit)
+    s_sum = s if config.dp_secure_aggregation else s * math.sqrt(k)   # noise of the sum
+    noise = float(torch.randn((), generator=generator, dtype=torch.float64)) * s_sum
+    share = (n_inside + noise) / k
+    return C * math.exp(-float(config.dp_clip_lr) * (share - float(config.dp_clip_quantile))), share
+
+
+def noise_std(config: Any, n_participants: int, C: Optional[float] = None) -> float:
+    """Std of the noise one client adds to its update (module docstring, Noise), for the
+    clip constant C of the round (default dp_clip_C)."""
+    s = float(config.dp_sigma) * float(config.dp_clip_C if C is None else C)
     return s / math.sqrt(n_participants) if config.dp_secure_aggregation else s

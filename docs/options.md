@@ -104,6 +104,15 @@ Client weights must be uniform. A client whose update is not defined (RetAvg or 
 outside the domain of the inverse map) or not finite sends the zero update
 (`dp_lift_failed`), and a diverged client no longer stops the run.
 
+`--dp-adaptive-clip` lets C follow a quantile of the update norms (Andrew et al.,
+NeurIPS 2021): C starts at `--dp-clip-C`, each participant also sends the noised bit
+"my update fits in the ball", and C is multiplied by exp(-eta (share - gamma)) with eta
+`--dp-clip-lr` (0.2) and gamma `--dp-clip-quantile` (0.5). The bits cost a share
+`--dp-clip-budget` (0.1) of the per-round privacy, accounted exactly with the updates
+(mu_r^2 = 4 / sigma^2 + 1 / sigma_bit^2). The budget records `bit_noise_std`, the noise of
+the share: it is small only with secure aggregation and enough clients per round. The
+round history records `dp_clip_C` and the noisy share `dp_inside_share`.
+
 What stays outside the guarantee. The validation and test records of a client belong
 to the protected unit: when they drive the plateau schedule, early stopping or the
 reported round, these choices leak them. The clean configuration is `--report last`,

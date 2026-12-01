@@ -98,6 +98,7 @@ class FLServer:
                           and getattr(config, "dp_level", "record") == "client")
         self._dp_generator = torch.Generator().manual_seed(int(config.seed) + 7_919)
         self._dp_diag: Dict[str, float] = {}
+        self._clip_C = float(getattr(config, "dp_clip_C", 1.0))     # adaptive: moves
         if self.client_dp and not float(config.dp_sigma) > 0:
             raise ValueError("client-level DP without noise: calibrate sigma first "
                              "(client_level.setup_client_dp)")
@@ -166,6 +167,8 @@ class FLServer:
             # client-level DP: share of clipped updates, median update norm, share of
             # clients whose inverse map was undefined (zero update)
             'dp_clip_frac': [], 'dp_update_norm': [], 'dp_lift_failed': [],
+            # adaptive clipping: C of the round, noisy share of updates inside the ball
+            'dp_clip_C': [], 'dp_inside_share': [],
         }
 
     # ------------------------------------------------------------------ #
@@ -239,12 +242,17 @@ class FLServer:
             strategy = 'fedavg'
 
         if self.client_dp:
-            from rfl.federated.privacy.client_level import noise_std, private_aggregate
-            agg, self._dp_diag = private_aggregate(
+            from rfl.federated.privacy.client_level import (noise_std, private_aggregate,
+                                                            update_clip)
+            k, C = len(client_state_dicts), self._clip_C
+            agg, self._dp_diag, inside = private_aggregate(
                 get_rule(strategy), self.global_state_dict, client_state_dicts,
-                client_stiefel_matrices, float(self.config.dp_clip_C),
-                noise_std(self.config, len(client_state_dicts)), self._dp_generator,
-                fedbn=self.fedbn)
+                client_stiefel_matrices, C, noise_std(self.config, k, C),
+                self._dp_generator, fedbn=self.fedbn)
+            if self.config.dp_adaptive_clip:
+                self._clip_C, share = update_clip(C, inside, k, self.config,
+                                                  self._dp_generator)
+                self._dp_diag.update(dp_clip_C=C, dp_inside_share=share)
         else:
             agg = self._aggregate_rule(strategy, client_state_dicts,
                                        client_stiefel_matrices, client_weights)

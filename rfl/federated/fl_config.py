@@ -195,9 +195,20 @@ class FLConfig(ExperimentConfig):
     # paper). It uses no data, so it costs no privacy.
     dp_clip_C: float = 1.0
 
-    # Noise std added to the averaged clipped gradient. Written by
-    # orchestration.setup_dp after calibration. 0 means no noise. Not a user setting.
+    # Noise std added to the averaged clipped gradient (record level), or noise
+    # multiplier of the updates (client level). Written by orchestration.setup_dp or
+    # client_level.setup_client_dp after calibration. 0 means no noise. Not a user setting.
     dp_sigma: float = 0.0
+    # Client level, adaptive clipping (Andrew et al., 2021): C starts at dp_clip_C and
+    # follows the dp_clip_quantile of the update norms, by the geometric update of rate
+    # dp_clip_lr on the noisy share of updates inside the ball. A share dp_clip_budget of
+    # the per-round privacy (mu_r^2) goes to that share. dp_sigma_bit, the noise of the
+    # clipping bits, is written by setup_client_dp (not a user setting).
+    dp_adaptive_clip: bool = False
+    dp_clip_quantile: float = 0.5
+    dp_clip_lr: float = 0.2
+    dp_clip_budget: float = 0.1
+    dp_sigma_bit: float = 0.0
 
     # Lattice spacing of the privacy-loss distribution for the FFT composition. The
     # accountant refines it to min(h, mu0/40), since the discretisation error is O(h)
@@ -345,6 +356,12 @@ class FLConfig(ExperimentConfig):
             raise ValueError(f"dp_level must be 'record' or 'client', got {self.dp_level!r}")
         if self.dp_secure_aggregation and self.dp_level != "client":
             raise ValueError("dp_secure_aggregation acts with dp_level='client'")
+        if self.dp_adaptive_clip and self.dp_level != "client":
+            raise ValueError("dp_adaptive_clip acts with dp_level='client'")
+        if not (0.0 < self.dp_clip_quantile < 1.0 and self.dp_clip_lr > 0
+                and 0.0 < self.dp_clip_budget < 1.0):
+            raise ValueError("adaptive clipping needs dp_clip_quantile and dp_clip_budget "
+                             "in (0, 1) and dp_clip_lr > 0")
 
         # The validation records are outside the guarantee. Warn when they drive a
         # choice that the released model depends on.
@@ -493,7 +510,8 @@ class FLConfig(ExperimentConfig):
         is hashed already.
         """
         config_dict = self.to_dict()
-        for key in ('experiment_dir', 'run_name', 'save_root', 'config_hash', 'dp_sigma'):
+        for key in ('experiment_dir', 'run_name', 'save_root', 'config_hash', 'dp_sigma',
+                    'dp_sigma_bit'):
             config_dict.pop(key, None)
         return hashlib.md5(
             json.dumps(config_dict, sort_keys=True).encode()).hexdigest()[:8]

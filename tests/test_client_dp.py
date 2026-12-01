@@ -19,13 +19,13 @@ def _stiefel(n, p, g):
 
 def test_sigma_meets_the_target_exactly_and_grows_with_the_rounds():
     for eps, delta, n in ((1.0, 1e-5, 1), (10.0, 1e-5, 300), (4.0, 1e-3, 50)):
-        sigma, mu = CL.calibrate_sigma(eps, delta, n)
+        sigma, _, mu = CL.calibrate_sigma(eps, delta, n)
         assert sigma == pytest.approx(2 * math.sqrt(n) / mu)
         assert gaussian_profile(eps, mu) == pytest.approx(delta, rel=1e-6)
         assert CL.epsilon_of_mu(CL.round_mu(sigma) * math.sqrt(n), delta) == \
             pytest.approx(eps, rel=1e-6)
-    s1, _ = CL.calibrate_sigma(10.0, 1e-5, 100)
-    s4, _ = CL.calibrate_sigma(10.0, 1e-5, 400)
+    s1, _, _ = CL.calibrate_sigma(10.0, 1e-5, 100)
+    s4, _, _ = CL.calibrate_sigma(10.0, 1e-5, 400)
     assert s4 == pytest.approx(2 * s1)                     # sqrt(N) composition
 
 
@@ -64,7 +64,7 @@ def _clients(rule_name, k=3, spread=0.05, seed=0):
 @pytest.mark.parametrize("name", ["projavg", "rlavg", "retavg", "pseavg"])
 def test_without_clipping_and_noise_each_rule_is_recovered(name):
     rule, glob, states, stiefel = _clients(name)
-    agg, diag = CL.private_aggregate(rule, glob, states, stiefel, C=1e6, noise_std=0.0,
+    agg, diag, _ = CL.private_aggregate(rule, glob, states, stiefel, C=1e6, noise_std=0.0,
                                      generator=torch.Generator().manual_seed(0))
     assert set(agg) == {"bimap.weight", "classifier.weight"}      # FedBN key left out
     W_t = glob["bimap.weight"]
@@ -87,7 +87,7 @@ def _capture(rule, tangent):
 
 def test_clipping_bounds_every_update_and_the_noise_is_tangent():
     rule, glob, states, stiefel = _clients("rlavg", k=1, spread=0.5)
-    agg, diag = CL.private_aggregate(_capture(rule, True), glob, states, stiefel, C=0.1,
+    agg, diag, _ = CL.private_aggregate(_capture(rule, True), glob, states, stiefel, C=0.1,
                                      noise_std=0.0,
                                      generator=torch.Generator().manual_seed(0))
     norm = math.sqrt(float((agg["bimap.weight"] ** 2).sum())
@@ -95,14 +95,14 @@ def test_clipping_bounds_every_update_and_the_noise_is_tangent():
     assert norm == pytest.approx(0.1) and diag["dp_clip_frac"] == 1.0
     W = glob["bimap.weight"]
     same = [{"bimap.weight": W.clone()}]
-    agg, _ = CL.private_aggregate(_capture(rule, True), glob,
+    agg, _, _ = CL.private_aggregate(_capture(rule, True), glob,
                                   [{**states[0], "bimap.weight": W.clone()}], same, C=1.0,
                                   noise_std=1.0, generator=torch.Generator().manual_seed(1))
     V = agg["bimap.weight"]
     assert float(V.norm()) > 1.0
     assert torch.allclose(W.T @ V + V.T @ W, torch.zeros(3, 3, dtype=V.dtype), atol=1e-8)
     assert torch.allclose(tangent_projection(W, V), V, atol=1e-10)
-    agg, _ = CL.private_aggregate(_capture(get_rule("projavg"), False), glob,
+    agg, _, _ = CL.private_aggregate(_capture(get_rule("projavg"), False), glob,
                                   [{**states[0], "bimap.weight": W.clone()}], same, C=1.0,
                                   noise_std=1.0, generator=torch.Generator().manual_seed(1))
     V = agg["bimap.weight"]                                       # ambient for projavg
@@ -119,7 +119,7 @@ def test_the_noise_of_the_mean_has_the_announced_scale():
     rule, glob, states, stiefel = _clients("projavg", k=4, spread=0.0)
     head = []
     for s in range(200):
-        agg, _ = CL.private_aggregate(rule, glob, states, stiefel, C=1.0, noise_std=2.0,
+        agg, _, _ = CL.private_aggregate(rule, glob, states, stiefel, C=1.0, noise_std=2.0,
                                       generator=torch.Generator().manual_seed(s))
         head.append((agg["classifier.weight"] - glob["classifier.weight"]).flatten())
     std = float(torch.cat(head).std())
@@ -132,7 +132,7 @@ def test_an_undefined_inverse_map_sends_the_zero_update():
     far = -W                                   # outside the domain of R_W^{-1}
     stiefel[1] = {"bimap.weight": far}
     states[1] = {**states[1], "bimap.weight": far}
-    agg, diag = CL.private_aggregate(rule, glob, states, stiefel, C=1.0, noise_std=0.0,
+    agg, diag, _ = CL.private_aggregate(rule, glob, states, stiefel, C=1.0, noise_std=0.0,
                                      generator=torch.Generator().manual_seed(0))
     assert diag["dp_lift_failed"] == 0.5
     assert torch.allclose(agg["bimap.weight"], W, atol=1e-10)    # both updates are zero
@@ -191,7 +191,7 @@ def test_a_non_finite_update_is_zero_and_float32_lifts_are_tangent():
     bad[0, 0] = float("nan")
     stiefel[1] = {"bimap.weight": bad}
     states[1] = {**states[1], "bimap.weight": bad}
-    agg, diag = CL.private_aggregate(rule, glob, states, stiefel, C=1e6, noise_std=0.0,
+    agg, diag, _ = CL.private_aggregate(rule, glob, states, stiefel, C=1e6, noise_std=0.0,
                                      generator=torch.Generator().manual_seed(0))
     assert diag["dp_lift_failed"] == 0.5 and torch.isfinite(agg["bimap.weight"]).all()
     # float32 clients: the lift is tangent to machine precision of float64.
@@ -199,7 +199,7 @@ def test_a_non_finite_update_is_zero_and_float32_lifts_are_tangent():
     f32 = [{k: v.float() for k, v in s.items()} for s in states]
     st32 = [{k: v.float() for k, v in s.items()} for s in stiefel]
     g32 = {k: v.float() for k, v in glob.items()}
-    agg, _ = CL.private_aggregate(_capture(rule, True), g32, f32, st32, C=1e6,
+    agg, _, _ = CL.private_aggregate(_capture(rule, True), g32, f32, st32, C=1e6,
                                   noise_std=0.0, generator=torch.Generator().manual_seed(0))
     W = polar_projection(g32["bimap.weight"].double())
     V = agg["bimap.weight"].double()
@@ -217,3 +217,40 @@ def test_client_level_refuses_targets_with_batch_norm_and_needs_noise():
     with pytest.raises(ValueError, match="without noise"):
         FLServer(create_spdnet(n_classes=2, n_channels=4, hidden_dim=2), cfg,
                  torch.device("cpu"))
+
+
+def test_adaptive_clipping_accounting_and_update():
+    from types import SimpleNamespace
+    sigma, sigma_bit, mu = CL.calibrate_sigma(5.0, 1e-5, 200, bit_share=0.1)
+    mu_r = CL.round_mu(sigma, sigma_bit)
+    assert mu_r * math.sqrt(200) == pytest.approx(mu)
+    assert 1 / sigma_bit ** 2 == pytest.approx(0.1 * mu_r ** 2)
+    plain, _, _ = CL.calibrate_sigma(5.0, 1e-5, 200)
+    assert sigma == pytest.approx(plain / math.sqrt(0.9))     # the update pays the bit
+    # Without bit noise, C moves to the target quantile of fixed update norms.
+    cfg = SimpleNamespace(dp_sigma_bit=1e-12, dp_secure_aggregation=True,
+                          dp_clip_lr=0.2, dp_clip_quantile=0.5)
+    norms = np.linspace(0.1, 2.0, 41)
+    C, g = 5.0, torch.Generator().manual_seed(0)
+    for _ in range(300):
+        C, share = CL.update_clip(C, int((norms <= C).sum()), len(norms), cfg, g)
+    assert C == pytest.approx(np.median(norms), rel=0.1)
+
+
+def test_federated_run_with_adaptive_clipping(tmp_path):
+    from rfl.data.synthetic import generate_synthetic_spd, save_dataset
+    from rfl.experiments.run_federated_experiment import main
+    path = tmp_path / "syn.npz"
+    save_dataset(generate_synthetic_spd(n_clients=6, samples_per_client=40, n_channels=6,
+                                        n_classes=2, seed=0), str(path))
+    out = tmp_path / "run"
+    main(["--synthetic-clients", str(path), "--model", "spdnet", "--hidden-dim", "4",
+          "--use-batch-norm", "--local-fc", "--rounds", "5", "--batch-size", "8",
+          "--learning-rate", "0.05", "--device", "cpu", "--dp-enabled", "--dp-level",
+          "client", "--secure-aggregation", "--dp-adaptive-clip", "--dp-clip-C", "0.05",
+          "--dp-target-eps", "8", "--save-dir", str(out)])
+    r = json.loads((out / "fl_results.json").read_text())
+    b, h = r["dp_budget"], r["round_history"]
+    assert b["adaptive_clip"] and b["sigma_bit"] > 0
+    assert b["realized_eps"] == pytest.approx(8.0, rel=1e-6)
+    assert len(h["dp_clip_C"]) == 5 and h["dp_clip_C"][0] == pytest.approx(0.05)
