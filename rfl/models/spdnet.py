@@ -85,9 +85,17 @@ from typing import List, Optional, Sequence
 import torch
 import torch.nn as nn
 
+import yetanotherspdnet.functions.spd_linalg as _spd_linalg
+
 from rfl.geometry.stiefel import polar_projection
 
 logger = logging.getLogger(__name__)
+
+# yetanotherspdnet's Whitening.backward prints its gradients at every training step (a
+# debug print left in the library, which rfl/utils/log_filter.py also removes from the
+# logs). Silenced here without touching the library: formatting the tensors took 20 to
+# 30 % of a step. The computation is unchanged.
+_spd_linalg.print = lambda *args, **kwargs: None
 
 try:
     from yetanotherspdnet.nn import BiMap, LogEig, ReEig, Vech
