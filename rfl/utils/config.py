@@ -28,7 +28,8 @@ LATER_DEFAULTS = {**TARGET_DEFAULTS, "spdnet_reeig_percentile_2": None,
                   "spdnet_input_batch_norm": False, "fl_bn_per_subject": False,
                   "dp_level": "record", "dp_secure_aggregation": False,
                   "dp_adaptive_clip": False, "dp_clip_quantile": 0.5, "dp_clip_lr": 0.1,
-                  "dp_clip_budget": 0.2, "dp_sigma_bit": 0.0}
+                  "dp_clip_budget": 0.2, "dp_sigma_bit": 0.0, "split_mode": "global",
+                  "test_split_seed": None}
 
 
 @dataclass
@@ -56,6 +57,12 @@ class ExperimentConfig:
     # ==================== Reproducibility ====================
     seed: int = 42                      # model init + training randomness
     data_split_seed: int = 42           # train/val/test split
+    # 'global': one stratified split over all trials (data_utils.split_indices).
+    # 'subject': each subject split on its own (data_utils.split_by_subject), its test
+    # trials drawn with test_split_seed (None: data_split_seed; an integer: the same
+    # test trials for every seed).
+    split_mode: str = 'global'
+    test_split_seed: Optional[int] = None
     deterministic: bool = True
 
     # ==================== Dataset ====================
@@ -341,11 +348,21 @@ class ExperimentConfig:
             raise ValueError("spdnet_bn_recalibrate needs a batch norm: SPDNet with "
                              "spdnet_use_batch_norm, or EEGNet with eegnet_norm_type "
                              "'batch'")
+        from rfl.data.data_utils import SPLIT_MODES
+        if self.split_mode not in SPLIT_MODES:
+            raise ValueError(f"split_mode must be one of {SPLIT_MODES}, got "
+                             f"{self.split_mode!r}")
         if self.spdnet_input_batch_norm and not (
                 self.model_type.lower() == 'spdnet' and self.spdnet_use_batch_norm):
             raise ValueError("spdnet_input_batch_norm needs SPDNet with "
                              "spdnet_use_batch_norm: the input layer takes the options "
                              "of the block layers")
+        if self.spdnet_input_batch_norm and (
+                self.spdnet_bn_type != 'mean_only'
+                or self.spdnet_bn_mean_type.startswith('adaptive')):
+            raise ValueError("spdnet_input_batch_norm is a pure re-centring: it needs "
+                             "spdnet_bn_type 'mean_only' and a non-adaptive mean (the "
+                             "ReEig floors of the input domains assume it)")
         if self.model_type.lower() == 'spdnet' and self.spdnet_use_batch_norm:
             from rfl.models.spdnet import validate_bn_options
             if self.batch_size < 2:

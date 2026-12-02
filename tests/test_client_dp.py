@@ -111,7 +111,7 @@ def test_clipping_bounds_every_update_and_the_noise_is_tangent():
 
 def test_the_noise_of_the_mean_has_the_announced_scale():
     from rfl.federated.fl_config import FLConfig
-    cfg = FLConfig(dp_enabled=True, dp_level="client", dp_clip_C=0.5)
+    cfg = FLConfig(dp_enabled=True, dp_level="client", split_mode="subject", dp_clip_C=0.5)
     cfg.dp_sigma = 3.0
     assert CL.noise_std(cfg, 9) == pytest.approx(1.5)
     cfg.dp_secure_aggregation = True
@@ -141,7 +141,7 @@ def test_an_undefined_inverse_map_sends_the_zero_update():
 def test_client_level_options_are_checked():
     from rfl.federated.fl_config import FLConfig
     from rfl.experiments.run_federated_experiment import check_command
-    ok = FLConfig(dp_enabled=True, dp_level="client", spdnet_use_batch_norm=True,
+    ok = FLConfig(dp_enabled=True, dp_level="client", split_mode="subject", spdnet_use_batch_norm=True,
                   spdnet_stiefel="trivialization", fl_local_fc=True)
     assert ok.dp_level == "client"
     assert "dp_level" not in FLConfig().to_dict()                 # old hashes kept
@@ -150,7 +150,7 @@ def test_client_level_options_are_checked():
                     (dict(fl_local_only=True), "sends none"),
                     (dict(dp_accounting="prirfed"), "record-level")):
         with pytest.raises(ValueError, match=msg):
-            FLConfig(dp_enabled=True, dp_level="client", **kw)
+            FLConfig(dp_enabled=True, dp_level="client", split_mode="subject", **kw)
     with pytest.raises(ValueError, match="dp_level='client'"):
         FLConfig(dp_enabled=True, dp_secure_aggregation=True)
     with pytest.raises(SystemExit):
@@ -211,9 +211,9 @@ def test_client_level_refuses_targets_with_batch_norm_and_needs_noise():
     from rfl.federated.server import FLServer
     from rfl.models.spdnet import create_spdnet
     with pytest.raises(ValueError, match="not private"):
-        FLConfig(dp_enabled=True, dp_level="client", spdnet_use_batch_norm=True,
+        FLConfig(dp_enabled=True, dp_level="client", split_mode="subject", spdnet_use_batch_norm=True,
                  subjects=[1, 2, 3], target_subjects=[3], dataset="BNCI2014_001")
-    cfg = FLConfig(dp_enabled=True, dp_level="client", device="cpu")
+    cfg = FLConfig(dp_enabled=True, dp_level="client", split_mode="subject", device="cpu")
     with pytest.raises(ValueError, match="without noise"):
         FLServer(create_spdnet(n_classes=2, n_channels=4, hidden_dim=2), cfg,
                  torch.device("cpu"))
@@ -247,7 +247,7 @@ def test_adaptive_clipping_needs_secure_aggregation_and_calibrated_bits():
     from rfl.federated.fl_config import FLConfig
     from rfl.federated.server import FLServer
     from rfl.models.spdnet import create_spdnet
-    kw = dict(model_type="spdnet", dp_enabled=True, dp_level="client",
+    kw = dict(model_type="spdnet", dp_enabled=True, dp_level="client", split_mode="subject",
               dp_adaptive_clip=True)
     with pytest.raises(ValueError, match="secure aggregation"):
         FLConfig(**kw)
@@ -293,9 +293,9 @@ def test_a_failed_local_training_is_a_zero_update_under_client_dp(monkeypatch, t
 
 def test_adaptive_clipping_settings_enter_the_hash_only_when_it_is_on():
     from rfl.federated.fl_config import FLConfig
-    off = FLConfig(model_type="spdnet", dp_enabled=True, dp_level="client").to_dict()
+    off = FLConfig(model_type="spdnet", dp_enabled=True, dp_level="client", split_mode="subject").to_dict()
     assert not {"dp_clip_lr", "dp_clip_budget", "dp_clip_quantile"} & set(off)
-    on = FLConfig(model_type="spdnet", dp_enabled=True, dp_level="client",
+    on = FLConfig(model_type="spdnet", dp_enabled=True, dp_level="client", split_mode="subject",
                   dp_secure_aggregation=True, dp_adaptive_clip=True).to_dict()
     assert on["dp_clip_lr"] == 0.1 and on["dp_clip_budget"] == 0.2
 
@@ -332,7 +332,7 @@ def test_a_non_finite_client_weight_is_a_zero_update_for_every_rule(name):
 
 def test_client_level_refuses_validation_driven_choices_and_iid_clients():
     from rfl.federated.fl_config import FLConfig
-    kw = dict(model_type="spdnet", dp_enabled=True, dp_level="client")
+    kw = dict(model_type="spdnet", dp_enabled=True, dp_level="client", split_mode="subject")
     for bad in (dict(report_rule="selected"), dict(lr_schedule="plateau"),
                 dict(report_rule="selected", early_stop_patience=5)):
         with pytest.raises(ValueError, match="validation records"):
@@ -383,3 +383,14 @@ def test_one_client_data_leaves_the_other_updates_unchanged(tmp_path, monkeypatc
     assert any(not torch.equal(a[0][k], b[0][k]) for k in a[0])
     for i in (1, 2):
         assert all(torch.equal(a[i][k], b[i][k]) for k in a[i])
+
+
+def test_client_level_needs_a_split_per_subject_on_real_data():
+    from rfl.federated.fl_config import FLConfig
+    kw = dict(model_type="spdnet", dp_enabled=True, dp_level="client")
+    with pytest.raises(ValueError, match="split_mode='subject'"):
+        FLConfig(**kw)
+    FLConfig(**kw, split_mode="subject")
+    FLConfig(**kw, data_path="/tmp/syn.npz")              # synthetic clients: pre-split
+    with pytest.raises(ValueError, match="act with dp_enabled"):
+        FLConfig(model_type="spdnet", dp_level="client")

@@ -351,7 +351,8 @@ class FLClient:
             order = torch.randperm(len(self._subject_data[s]['train'])).tolist()
             cut = [order[i:i + b] for i in range(0, len(order), b)]
             if len(cut) > 1 and len(cut[-1]) < min(SUB_MIN, b):
-                cut[-2] += cut.pop()
+                tail = cut.pop()
+                cut[-1] = cut[-1] + tail
             runs[s] = cut
         while True:
             left = [s for s in subs if runs[s]]

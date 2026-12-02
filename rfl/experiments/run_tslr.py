@@ -38,6 +38,8 @@ from typing import Any, Dict, List
 
 import numpy as np
 
+from rfl.experiments.cross_subject import add_split_args, add_target_args, split_config
+
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     from rfl.data.reduction import add_reduction_args
@@ -58,12 +60,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     g.add_argument("--fmin", type=float, default=8.0)
     g.add_argument("--fmax", type=float, default=32.0)
     g.add_argument("--val-size", type=float, default=0.10)
+    add_split_args(g)
     g.add_argument("--test-size", type=float, default=0.15)
     g.add_argument("--cov-estimator", default="scm", choices=["scm", "lwf"])
     g.add_argument("--cov-shrinkage", type=float, default=0.0)
     g.add_argument("--cov-regularization", type=float, default=0.0)
     add_reduction_args(p)
-    from rfl.experiments.cross_subject import add_target_args
     add_target_args(p, roles=False)
     g = p.add_argument_group("baseline")
     g.add_argument("--mode", default="local", choices=["local", "pooled", "xsubj"],
@@ -210,7 +212,7 @@ def main(argv=None) -> Dict[str, Any]:
         data_path=os.path.abspath(args.synthetic_clients) if is_syn else "",
         model_type="spdnet", data_type="spd" if is_syn else "covariance",
         task=args.task, resample=args.resample, fmin=args.fmin, fmax=args.fmax,
-        val_size=args.val_size, test_size=args.test_size,
+        val_size=args.val_size, test_size=args.test_size, **split_config(args),
         cov_estimator=args.cov_estimator, cov_shrinkage=args.cov_shrinkage,
         cov_regularization=args.cov_regularization, fl_aggregation="projavg",
         seed=args.seed, data_split_seed=args.seed, **reduction_config(args),

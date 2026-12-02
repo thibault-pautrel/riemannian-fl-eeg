@@ -446,6 +446,53 @@ def split_indices(y: np.ndarray, val_size: float, test_size: float,
     return train, val, test
 
 
+SPLIT_MODES = ("global", "subject")
+
+
+def split_by_subject(y: np.ndarray, subject_of, val_size: float, test_size: float,
+                     seed: int, test_seed: Optional[int] = None
+                     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(train, val, test) indices, each subject split on its own and stratified by
+    label: its test trials drawn with `test_seed` (None: `seed`; an integer: the same
+    test trials for every run seed), then its validation trials from the rest with
+    `seed`. The split of a subject depends on
+    its own trials and the seeds only: replacing one subject's data changes no other
+    subject's split (client-level DP), and the test trials never serve as training or
+    validation trials under another seed (tuning seeds, final seeds)."""
+    y, subject_of = np.asarray(y), np.asarray(subject_of)
+
+    def cut(ix, size, sd, s):
+        rs = int(np.random.SeedSequence([int(sd), int(s)]).generate_state(1)[0])
+        counts = np.bincount(y[ix])
+        n_out = int(np.ceil(size * len(ix)))
+        strat = (y[ix] if counts[counts > 0].min() >= 2
+                 and n_out >= len(np.unique(y[ix])) else None)
+        return train_test_split(ix, test_size=size, random_state=rs, stratify=strat)
+
+    tr, va, te = [], [], []
+    for s in np.unique(subject_of):
+        idx = np.flatnonzero(subject_of == s)
+        rest, test = cut(idx, test_size, seed if test_seed is None else test_seed, s)
+        train, val = cut(rest, val_size / (1.0 - test_size), seed, s)
+        tr.append(train), va.append(val), te.append(test)
+    return tuple(np.sort(np.concatenate(p)) for p in (tr, va, te))
+
+
+def trial_split(dataset_name: str, y: np.ndarray, subject_of, val_size: float,
+                test_size: float, seed: int, mode: str = "global",
+                test_seed: Optional[int] = None
+                ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(train, val, test) indices of the split shared by every runner: one stratified
+    split over all trials ('global', `split_indices` on `split_strata`), or one per
+    subject ('subject', `split_by_subject`)."""
+    if mode == "subject":
+        return split_by_subject(y, subject_of, val_size, test_size, seed, test_seed)
+    if mode != "global":
+        raise ValueError(f"split mode must be one of {SPLIT_MODES}, got {mode!r}")
+    return split_indices(y, val_size, test_size, seed,
+                         split_strata(dataset_name, y, subject_of))
+
+
 def create_splits(
     X: np.ndarray,
     y: np.ndarray,
@@ -456,6 +503,7 @@ def create_splits(
     random_state: int = 42,
     verbose: bool = True,
     strata: Optional[np.ndarray] = None,
+    indices: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
     """Split trials into train, validation and test sets.
 
@@ -482,6 +530,8 @@ def create_splits(
         random_state: Seed of the splits.
         verbose: Print split sizes.
         strata: Strata of the 'random' split (`split_strata`). None: the label.
+        indices: (train, val, test) indices to use as they are (`trial_split`),
+            whatever split_type.
 
     Returns:
         Dict with keys 'train', 'val', 'test', each an (X, y) pair. 'val' may be empty.
@@ -498,6 +548,10 @@ def create_splits(
     train_mask = None
     val_mask = None
     test_mask = None
+    if indices is not None:
+        train_mask, val_mask, test_mask = (np.isin(np.arange(n_trials), i)
+                                           for i in indices)
+        split_type = 'given'
 
     if split_type == 'session':
         if 'session' not in meta.columns:

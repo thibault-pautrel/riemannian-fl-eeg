@@ -50,7 +50,7 @@ from rfl.federated.aggregation import (
     polar_projection,
 )
 from rfl.federated.client import DATASET_SAMPLING_RATES, FLClient
-from rfl.training.divergence import DIVERGENCE_ERRORS, TrainingDiverged
+from rfl.training.divergence import TrainingDiverged
 from rfl.utils.metrics import macro_f1
 from rfl.utils.schedules import compute_round_lr  # noqa: F401  (re-exported)
 
@@ -489,11 +489,13 @@ class FLServer:
                     )
                 if self.client_dp and not _finite(client.local_state_dict()):
                     raise TrainingDiverged("non-finite local keys")
-            except DIVERGENCE_ERRORS:
-                # Under client-level DP a client's data must not stop the run: its
-                # update becomes zero (rfl/federated/privacy/client_level.py).
+            except Exception as err:
+                # Under client-level DP a client's data must not stop the run, whatever
+                # the error: its update becomes zero (privacy/client_level.py).
                 if not self.client_dp:
                     raise
+                logger.warning(f"[DP] client {client.client_id}: local training failed "
+                               f"({type(err).__name__}: {err}), zero update")
                 failed_training.append(len(client_state_dicts))
                 client.receive_global_model(self.global_state_dict)
                 client.load_local_state(snapshot)
@@ -674,7 +676,7 @@ class FLServer:
         try:
             return subject_validation(model, self.held, self.config, self.device,
                                       shared_head=not self.config.fl_local_fc)
-        except DIVERGENCE_ERRORS:
+        except Exception:
             if not self.client_dp:
                 raise
             return {"loss": float("nan"), "acc": float("nan"), "f1": float("nan")}
@@ -714,7 +716,7 @@ class FLServer:
                 else:
                     evals = client.evaluate_global_model(
                         self.global_state_dict, criterion, splits=("val", "test"))
-            except DIVERGENCE_ERRORS:
+            except Exception:
                 # Client-level DP: one client's data must not stop the run.
                 if not self.client_dp:
                     raise
@@ -929,7 +931,7 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
         their data loaders, the Targets (empty without target_subjects or with role
         'local') and the Helds (empty without val_subjects).
     """
-    from rfl.data.data_utils import resolve_resample, split_indices
+    from rfl.data.data_utils import resolve_resample
     from rfl.data.reduction import (reduce_indices, reduce_pool, reduced_positions,
                                     subject_rng)
     from rfl.experiments.cross_subject import members, split_held, split_targets
@@ -967,11 +969,10 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
 
     # ---- one global split, identical to the centralized one -------------------
     split_seed = int(config.data_split_seed)
-    from rfl.data.data_utils import split_strata
-    strata = split_strata(dataset_name, y_all, meta_all['subject'])
-    train_idx, val_idx, test_idx = split_indices(y_all, float(config.val_size),
-                                                 float(config.test_size), split_seed,
-                                                 strata)
+    from rfl.data.data_utils import trial_split
+    train_idx, val_idx, test_idx = trial_split(
+        dataset_name, y_all, meta_all['subject'].to_numpy(), float(config.val_size),
+        float(config.test_size), split_seed, config.split_mode, config.test_split_seed)
 
     train_set, val_set, test_set = set(train_idx), set(val_idx), set(test_idx)
     if verbose:

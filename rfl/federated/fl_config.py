@@ -280,6 +280,9 @@ class FLConfig(ExperimentConfig):
                     "fl_fedbn=False shares the SPD batch norm, which needs a running "
                     "mean that can be combined across clients: bn_type 'mean_only' with "
                     f"a mean in {SHARED_MEAN_TYPES}. Keep FedBN for the other layers.")
+        if not self.fl_fedbn and self.spdnet_input_batch_norm:
+            raise ValueError("the input batch norm re-centres each client (or subject): "
+                             "shared across clients it re-centres nothing. Keep FedBN.")
         if self.fl_bn_per_subject:
             why = [w for w, bad in (
                 ("a normalisation layer", not self.has_batch_norm()),
@@ -342,8 +345,10 @@ class FLConfig(ExperimentConfig):
 
         # Differential privacy.
         if not self.dp_enabled:
-            if self.dp_adaptive_clip:
-                raise ValueError("dp_adaptive_clip acts with dp_enabled")
+            if (self.dp_adaptive_clip or self.dp_secure_aggregation
+                    or self.dp_level != "record"):
+                raise ValueError("dp_level, dp_secure_aggregation and dp_adaptive_clip "
+                                 "act with dp_enabled")
             return
 
         if not 0.0 < self.dp_target_delta < 1.0:
@@ -383,7 +388,7 @@ class FLConfig(ExperimentConfig):
                 "clients would drive the released model outside the guarantee. Use "
                 "report_rule='last', no early stopping and no plateau schedule, or "
                 "validation subjects (val_subjects).")
-        if driven and self.dp_level != "client":
+        if driven and self.dp_level != "client" and not self.val_subjects:
             warnings.warn(
                 f"dp_enabled with {', '.join(driven)}: the validation records drive the "
                 "training, and the guarantee does not cover them (docs/options.md, Differential privacy).",
@@ -454,6 +459,10 @@ class FLConfig(ExperimentConfig):
         if self.fl_client_partition != "subject":
             raise ValueError("client-level DP protects a client: with IID clients the "
                              "trials of one subject spread over every client")
+        if not self.data_path and self.split_mode != "subject":
+            raise ValueError("client-level DP needs split_mode='subject': the global "
+                             "split ties the trials of each client to the data of the "
+                             "others (one client's labels move the others' splits)")
 
     def _validate_personalisation(self):
         """Check the personalisation settings (fl_local_fc, fl_local_only, re-fit)."""

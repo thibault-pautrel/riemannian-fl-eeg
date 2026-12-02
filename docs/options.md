@@ -113,7 +113,7 @@ exp(-eta (share - gamma)) with eta `--dp-clip-lr` (0.1) and gamma `--dp-clip-qua
 the per-round privacy, accounted exactly with the updates
 (mu_r^2 = 4 / sigma^2 + 1 / sigma_bit^2). The budget records `bit_noise_std`, the noise
 std of the share (sigma_bit / k). C stays near its target when eta x `bit_noise_std` is
-below about 0.15: with T = 300 and delta = 1e-5, from eps = 2 with 50 clients per round
+below about 0.15: with T = 300 and delta = 1e-5, above eps = 2 with 50 clients per round
 and from eps = 1 with 100. Below, the run warns and a fixed C is better. The round
 history records `dp_clip_C` and the noisy share `dp_inside_share`.
 

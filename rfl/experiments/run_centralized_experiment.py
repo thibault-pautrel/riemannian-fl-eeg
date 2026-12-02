@@ -40,7 +40,7 @@ from torch.utils.data import DataLoader
 
 from rfl.data.data_utils import load_moabb_dataset, create_splits, filter_binary_task, resolve_resample
 from rfl.data.reduction import reduction_config
-from rfl.experiments.cross_subject import target_config
+from rfl.experiments.cross_subject import add_split_args, split_config, target_config
 from rfl.data.datasets import build_dataset
 from rfl.data.registry import dataset_default, get_sampling_rate, is_known_dataset
 from rfl.models.eegnet import create_eegnet
@@ -126,8 +126,13 @@ def prepare_centralized_data(
         print("      This maximizes training data and provides standard ML split.")
     print(f"{'='*70}\n")
     
-    from rfl.data.data_utils import split_strata
-    strata = split_strata(dataset_name, y, meta.reset_index(drop=True)['subject'])
+    from rfl.data.data_utils import split_strata, trial_split
+    subject_of = np.asarray(meta.reset_index(drop=True)['subject'])
+    strata = split_strata(dataset_name, y, subject_of)
+    mode = config.split_mode if config is not None else "global"
+    given = (trial_split(dataset_name, y, subject_of, val_size, test_size, data_split_seed,
+                         mode, config.test_split_seed)
+             if mode != "global" else None)
     split_data = create_splits(
         X=X,
         y=y,
@@ -138,15 +143,15 @@ def prepare_centralized_data(
         random_state=data_split_seed,
         verbose=True,
         strata=strata,
+        indices=given,
     )
     targets, held = [], []
     if config is not None and (config.train_trials_per_class or config.target_subjects):
         # On the indices of the same split as create_splits and the federated runs:
         # fewer calibration trials per subject (rfl/data/reduction.py), or target
         # subjects set apart (rfl/experiments/cross_subject.py).
-        from rfl.data.data_utils import split_indices
-        tr, va, te = split_indices(y, val_size, test_size, data_split_seed, strata)
-        subject_of = np.asarray(meta.reset_index(drop=True)['subject'])
+        tr, va, te = given or trial_split(dataset_name, y, subject_of, val_size,
+                                          test_size, data_split_seed)
         if config.target_subjects:
             from rfl.experiments.cross_subject import split_held, split_targets
             targets = split_targets(X, y, subject_of, tr, va, te, list(subjects), config)
@@ -629,6 +634,7 @@ def _build_arg_parser():
                         "selected on --selection-metric. 'last' requires "
                         "--early-stopping-patience 0.")
     p.add_argument("--val-size", type=float, default=0.1)
+    add_split_args(p)
     p.add_argument("--test-size", type=float, default=0.15)
 
     # Misc and output
@@ -792,6 +798,7 @@ def config_from_args(args, src: str) -> ExperimentConfig:
         lr_plateau_factor=args.lr_plateau_factor, lr_min=args.lr_min,
         lr_schedule=args.lr_schedule, report_rule=args.report,
         val_size=args.val_size, test_size=args.test_size, resample=args.resample,
+        **split_config(args),
         **reduction_config(args), **target_config(args),
         fmin=args.fmin, fmax=args.fmax,
         seed=args.seed, data_split_seed=args.seed, device=args.device,

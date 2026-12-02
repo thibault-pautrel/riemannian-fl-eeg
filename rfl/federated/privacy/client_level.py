@@ -64,7 +64,7 @@ mu_r^2 = 4/sigma^2 + 1/sigma_b^2. A share rho of mu_r^2 (`dp_clip_budget`) goes 
 bit: sigma = 2 / (sqrt(1 - rho) mu_r), sigma_b = 1 / (sqrt(rho) mu_r). The share b~ has
 noise std sigma_b / k (budget: bit_noise_std). C stays near its target when
 eta * bit_noise_std is below about 0.15 (simulation, defaults eta 0.1, rho 0.2): with
-50 clients from eps = 2, with 100 clients from eps = 1 (T = 300, delta = 1e-5). Below,
+50 clients above eps = 2, with 100 clients from eps = 1 (T = 300, delta = 1e-5). Below,
 C is a random walk and a fixed C is better; setup_client_dp warns.
 
 Simulation, not deployment. The noise comes from a generator seeded by the run seed,
@@ -192,6 +192,10 @@ def setup_client_dp(config: Any, n_clients: int, verbose: bool = True) -> Dict[s
     eps_any = epsilon_of_mu(mu_r * math.sqrt(int(config.fl_rounds)),
                             float(config.dp_target_delta))
     k = max(1, math.ceil(n_clients * float(config.fl_client_fraction)))
+    if float(config.dp_target_delta) >= 1.0 / n_clients:
+        logger.warning(f"[DP] delta={config.dp_target_delta:g} is not small against "
+                       f"1/n_clients = {1 / n_clients:.3g}: a mechanism releasing one "
+                       "client at random would meet it")
     bit_noise = sigma_bit / k if sigma_bit else None       # secure aggregation only
     if bit_noise and float(config.dp_clip_lr) * bit_noise > 0.15:
         logger.warning(f"[DP] adaptive clipping: the share of updates inside the ball has "

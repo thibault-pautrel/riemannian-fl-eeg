@@ -18,8 +18,9 @@ Rule = Tuple[Sequence[str], Callable[[object], bool], str]
 
 
 def _bn_layer(a) -> bool:
-    return ((a.model == "eegnet" and a.eegnet_norm_type == "batch")
-            or (a.model == "spdnet" and a.use_batch_norm))
+    model = getattr(a, "model", None)
+    return ((model == "eegnet" and getattr(a, "eegnet_norm_type", None) == "batch")
+            or (model == "spdnet" and bool(getattr(a, "use_batch_norm", False))))
 
 
 def _real(a) -> bool:
@@ -93,8 +94,13 @@ RULES: List[Rule] = [
     (("bn_per_subject",), lambda a: a.subjects_per_client > 1,
      "only acts with --subjects-per-client above 1 (one subject: per client)"),
     (("bn_per_subject",), _bn_layer, "needs a batch norm (--use-batch-norm)"),
-    (("target_group_size",), lambda a: bool(a.target_subjects),
-     "only acts with --target-subjects"),
+    (("test_split_seed",), lambda a: getattr(a, "split_mode", "global") == "subject",
+     "only acts with --split-mode subject"),
+    (("target_group_size",),
+     lambda a: bool(a.target_subjects) and bool(getattr(a, "target_ns", None))
+     and _bn_layer(a),
+     "only acts with --target-subjects, --target-ns and a batch norm (the statistics "
+     "of a new client)"),
     (("calibration_val_fraction", "calibration_order", "reduced_subjects"),
      lambda a: a.train_trials_per_class is not None,
      "only acts with --train-trials-per-class"),
@@ -256,6 +262,7 @@ FIELD_FLAGS = {
     "dp_clip_lr": "--dp-clip-lr", "dp_clip_budget": "--dp-clip-budget",
     "fl_weight_by_samples": "--weight-by-samples",
     "target_group_size": "--target-group-size", "val_subjects": "--val-subjects",
+    "split_mode": "--split-mode", "test_split_seed": "--test-split-seed",
     "fl_local_epochs": "--local-epochs", "freeze_trunk": "--freeze-trunk",
     "report_rule": "--report", "early_stop_patience": "--early-stop-patience",
     "early_stopping_patience": "--early-stopping-patience",

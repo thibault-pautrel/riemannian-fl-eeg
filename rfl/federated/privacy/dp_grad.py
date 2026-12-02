@@ -221,17 +221,25 @@ def _per_sample_tangent_grads_loop(model: nn.Module, x: torch.Tensor, y: torch.T
     params = [p for (_, p, _) in groups]
     charts = _charts(groups) if charts is None else charts
     out: List[List[torch.Tensor]] = []
+    first_error = None
     for i in range(x.shape[0]):
         try:
             loss_i = criterion(model(x[i:i + 1]), y[i:i + 1])
             grads = torch.autograd.grad(loss_i, params, retain_graph=False)
-        except (RuntimeError, ValueError):
+        except (RuntimeError, ValueError) as err:
             # A record on which the model fails (for example a non-finite matrix in
             # an eigendecomposition) gets a NaN gradient, which the mechanism turns
             # into a zero contribution: the step never fails because of one record.
+            first_error = first_error or err
             grads = [torch.full_like(p, float("nan")) for p in params]
         out.append([ch.project(g) if ch is not None else g
                     for ch, g in zip(charts, grads)])
+    if first_error is not None and all(
+            all(torch.isnan(g).all() for g in gs) for gs in out):
+        # Every record failed: a bug of the run (a dtype or device mismatch), not a
+        # property of the data. Silently releasing pure noise would hide it.
+        raise RuntimeError("every record of the batch failed in the per-sample "
+                           "gradient") from first_error
     return out
 
 

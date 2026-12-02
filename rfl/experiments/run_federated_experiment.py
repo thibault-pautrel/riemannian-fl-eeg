@@ -62,7 +62,7 @@ import torch.nn as nn
 
 
 from rfl.data.reduction import reduction_config
-from rfl.experiments.cross_subject import target_config
+from rfl.experiments.cross_subject import add_split_args, split_config, target_config
 from rfl.data.registry import DATASET_CONFIGS, dataset_default
 from rfl.experiments.run_centralized_experiment import _spd_bn_config, warn_uncalibrated
 from rfl.federated.fl_config import FLConfig
@@ -227,6 +227,7 @@ def run_federated_experiment(
         from rfl.federated.privacy.orchestration import setup_dp
         dp_budget = setup_dp(config, clients, global_model,
                              nn.CrossEntropyLoss(), device, verbose=verbose)
+        config.save(save_dir)        # with the calibrated sigma
 
     # ---- federated training --------------------------------------------------
     server = FLServer(global_model=global_model, config=config, device=device)
@@ -577,6 +578,7 @@ def _build_arg_parser():
     g.add_argument("--val-size", "--local-val-size", dest="val_size", type=float,
                    default=0.10, help="Validation fraction of the global split, shared "
                                       "with the centralised runs.")
+    add_split_args(g)
     g.add_argument("--test-size", "--local-test-size", dest="test_size", type=float,
                    default=0.15, help="Test fraction of the global split.")
     # Covariance (real EEG, SPDNet). --cov-shrinkage is only used by 'lwf'.
@@ -820,7 +822,7 @@ def config_from_args(args) -> FLConfig:
         data_path=os.path.abspath(args.synthetic_clients) if is_syn else "",
         data_type=data_type, task=args.task,
         resample=args.resample, fmin=args.fmin, fmax=args.fmax,
-        val_size=args.val_size, test_size=args.test_size,
+        val_size=args.val_size, test_size=args.test_size, **split_config(args),
         **reduction_config(args), **target_config(args),
         cov_estimator=args.cov_estimator, cov_shrinkage=args.cov_shrinkage,
         cov_regularization=args.cov_regularization,

@@ -185,6 +185,23 @@ def validate(config) -> None:
                          "needs the federated runner with local-only training")
 
 
+def add_split_args(g) -> None:
+    """--split-mode and --test-split-seed (data_utils.trial_split), for every runner."""
+    g.add_argument("--split-mode", default="global", choices=["global", "subject"],
+                   help="global: one stratified split of all trials; subject: each "
+                        "subject split on its own, its test trials the same for every "
+                        "seed (needed by client-level DP, used by the cross-subject "
+                        "study).")
+    g.add_argument("--test-split-seed", type=int, default=None,
+                   help="With --split-mode subject: seed of the test trials, the same "
+                        "for every run seed (default: the run seed).")
+
+
+def split_config(args) -> Dict[str, Any]:
+    """The split fields of the config, from add_split_args."""
+    return dict(split_mode=args.split_mode, test_split_seed=args.test_split_seed)
+
+
 def add_target_args(p: argparse.ArgumentParser, roles: bool = True) -> None:
     """--target-subjects, --target-ns and (federated runner) --target-role."""
     g = p.add_argument_group("cross-subject protocol (rfl/experiments/cross_subject.py)")

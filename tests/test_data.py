@@ -451,3 +451,28 @@ def test_liu2024_split_is_stratified_by_subject_and_label_the_others_by_label():
     out = create_splits(X, y, meta, "random", 0.10, 0.15, 7, verbose=False, strata=strata)
     tr, va, te = split_indices(y, 0.10, 0.15, 7, strata)
     assert np.array_equal(out["test"][0], X[np.sort(te)])     # the same split
+
+
+def test_split_by_subject_isolates_subjects_and_can_fix_the_test_set():
+    from rfl.data.data_utils import split_by_subject, split_indices, split_strata, trial_split
+    rng = np.random.default_rng(0)
+    subject = np.repeat([1, 2, 3, 4], 40)
+    y = np.tile(np.repeat([0, 1], 20), 4)
+    tr, va, te = split_by_subject(y, subject, 0.1, 0.15, seed=5)
+    assert len(np.intersect1d(tr, te)) == len(np.intersect1d(va, te)) == 0
+    for s in (1, 2, 3, 4):              # every subject: both classes in val and test
+        for part in (va, te):
+            assert set(y[part][subject[part] == s]) == {0, 1}
+    # Another subject's labels change no split of subject 1.
+    y2 = y.copy()
+    y2[subject == 2] = rng.permutation(y2[subject == 2])
+    for a, b in zip((tr, va, te), split_by_subject(y2, subject, 0.1, 0.15, seed=5)):
+        assert np.array_equal(a[subject[a] == 1], b[subject[b] == 1])
+    # A fixed test seed: the same test trials whatever the run seed.
+    te1 = split_by_subject(y, subject, 0.1, 0.15, seed=1, test_seed=0)[2]
+    te2 = split_by_subject(y, subject, 0.1, 0.15, seed=2, test_seed=0)[2]
+    assert np.array_equal(te1, te2)
+    # The global mode is the former split.
+    for a, b in zip(trial_split("BNCI2014_001", y, subject, 0.1, 0.15, 3),
+                    split_indices(y, 0.1, 0.15, 3, split_strata("BNCI2014_001", y, subject))):
+        assert np.array_equal(a, b)

@@ -488,12 +488,28 @@ def test_per_subject_client_uses_the_statistics_of_each_subject():
     assert all(len({s for s, _, _ in st}) == len(st) <= 2 for st in steps6)
     assert sorted(len(y) for st in steps6 for _, _, y in st)[0] >= 8
     assert sum(len(y) for st in steps6 for _, _, y in st) == len(y6)
-    # Five subjects of 80 trials, B = 32 (sub-batches of 8, 4 subjects per step): the
-    # steps of a pass are balanced (3 and 2 subjects), none of a single subject.
+    # Every training trial exactly once per epoch, whatever the run lengths (37 trials
+    # in runs of 11: 11, 11, 15; 12 trials: one run of 12).
+    import collections
+    for n_trials in (37, 12):
+        for s in list(c6._subject_data)[:2]:
+            ds = c6._subject_data[s]['train']
+            c6._subject_data[s]['train'] = torch.utils.data.Subset(ds, range(n_trials))
+        c6.config.batch_size = 44                        # b = max(8, 44 / 4) = 11
+        seen = collections.Counter()
+        for st in c6.train_steps():
+            for s, x, _ in st:
+                seen.update((s, float(v)) for v in x.reshape(len(x), -1)[:, 0])
+        assert max(seen.values()) == 1
+        assert sum(seen.values()) == sum(len(d['train']) for d in c6._subject_data.values())
+    # Five subjects, B = 32 (sub-batches of 8, 4 subjects per step): the steps of a pass
+    # are balanced (3 and 2 subjects), none of a single subject.
     c6.config.batch_size = 32
     c6._subject_data.pop(6)
     sizes = [len(st) for st in c6.train_steps()]
-    assert set(sizes) == {2, 3} and sum(sizes) == 5 * 10
+    n = [len(d['train']) for d in c6._subject_data.values()]
+    runs = sum(max(1, m // 8 + (m % 8 >= 8)) for m in n)       # short last runs merged
+    assert set(sizes) <= {2, 3} and sum(sizes) == runs
     c.train_local(2, torch.nn.CrossEntropyLoss(), 0.05)
     m1 = c._subject_buffers[1]["batch_norm_in.running_mean"].clone()
     m2 = c._subject_buffers[2]["batch_norm_in.running_mean"]
