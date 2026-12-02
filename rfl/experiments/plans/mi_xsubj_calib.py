@@ -27,8 +27,9 @@ every source, --bn-per-subject), so that the input BN normalises each subject, a
 the federated arms whose floors share the percentile. As the arms of mi_xsubj, they set
 their running statistics exactly after training (--bn-recalibrate). Training: Adam
 (default betas 0.9, 0.999: its momentum is not tuned) with the schedule of the
-batch-norm study, learning rates LR. Selection: the validation loss of the validation
-subjects (mi_xsubj, validation), mean over 3 seeds.
+batch-norm study, learning rates LR. Selection: within a run, the epoch or round of
+the lowest validation loss of the validation subjects (mi_xsubj, validation); between
+settings, their mean validation accuracy over 3 seeds.
 
 Runs per fold: (36 + 27) per architecture, plus the extensions. For Liu2024 the DAG
 also holds the calibration of mi_spdnet_bn_calib, shared with mi_study: finish it from
