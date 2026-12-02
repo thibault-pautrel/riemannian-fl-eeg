@@ -35,7 +35,7 @@ primary adaptation unless said otherwise:
 
     recalibration  primary statistics - those of the sources ('none'), same head
     new head       new head - refitted shared head (N > 0)
-    stats          new client ('client') - target alone ('pool'), every head
+    stats          new client ('client') - the target's own trials ('pool'), every head
     input          inbn - bn, rc - inbn (SPDNet), ea - bn (EEGNet)
     train          statistics per subject - per client (k > 1)
     k              k > 1 - 1 (statistics per client)
@@ -88,7 +88,7 @@ HEADS = {"shared": "as trained", "shared_ft": "refitted", "local": "new",
 TSLR_COLUMN = {"pooled": "shared", "pooled_plus": "shared_ft", "local": "local"}
 FAMILIES = ["recalibration", "new head", "stats", "input", "train", "k", "norm",
             "pooled", "central"]
-COLOURS = {"rflBn": "2A78D6", "rflInbn": "1BAF7A", "rflShBn": "8E44AD",
+COLOURS = {"rflBn": "2A78D6", "rflInbn": "1BAF7A", "rflRc": "D4881C", "rflShBn": "8E44AD",
            "rflTslr": "52514E"}
 
 
@@ -374,7 +374,8 @@ def tests_table(t: pd.DataFrame) -> List[str]:
 
 def _style(r) -> str:
     colour = ("rflShBn" if r["norm"] == "shared" else
-              "rflInbn" if r["input"] in ("inbn", "ea", "rc") else "rflBn")
+              "rflRc" if r["input"] == "rc" else
+              "rflInbn" if r["input"] in ("inbn", "ea") else "rflBn")
     dash = {"subject": "densely dotted"}.get(r["train"],
                                               "dashed" if r["k"] not in ("1", "-", "all")
                                               else "solid")
@@ -417,6 +418,7 @@ def figure(s: pd.DataFrame, path: Path) -> bool:
         return False
     legend = [("FedBN", "rflBn, line width=2pt"),
               ("input BN / EA", "rflInbn, line width=2pt"),
+              ("re-centring BN", "rflRc, line width=2pt"),
               ("shared BN", "rflShBn, line width=2pt"), ("k = 1", "black!70, thick"),
               ("k = 5", "black!70, thick, dashed"),
               ("BN per subject", "black!70, thick, densely dotted"),

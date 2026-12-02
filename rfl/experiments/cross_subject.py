@@ -9,13 +9,13 @@ cross-validation, rfl/experiments/plans/mi_xsubj_calib.py), so that no choice of
 depends on its targets. One exception: the BiMap dimension comes from the batch-norm
 study (registry value, or for Liu2024 its within-subject calibration on every subject).
 
-Split. The trials of every subject are split as in the within-subject protocol (the
-split of the run, rfl/data/data_utils.py:trial_split), then the targets are set apart
-(`split_targets`). The sources keep their training, validation and test trials. From
-the training and validation trials of a target, N labeled trials per class are drawn as
-in the data-quantity study (rfl/data/reduction.py:reduce_pool, generator of the
-subject's position and the run seed): nested in N, and the same trials as the datasize
-runs of the same seed. A target then has:
+Split. The trials of every subject are split with the split of the run
+(rfl/data/data_utils.py:trial_split; the plans split each subject on its own,
+--split-mode subject), then the targets are set apart (`split_targets`). The sources
+keep their training, validation and test trials. From the training and validation
+trials of a target, N labeled trials per class are drawn with the procedure of the
+data-quantity study (rfl/data/reduction.py:reduce_pool, generator of the subject's
+position and the run seed), nested in N. A target then has:
 
     pool    all its trials, without their labels: the statistics of its recording
     test    all its trials outside the labeled ones of the largest N, the same for
@@ -29,9 +29,11 @@ held out of the sources: they never train either.
 Every epoch or round, the model a new subject would receive (`new_subject_model`) is
 scored on them as in the adaptation with labels: batch-norm statistics recomputed on
 the subject's trials, a new head fitted on PROBE_N = 5 labeled trials per class (drawn
-once per subject and seed, C = PROBE_C), scored on its other trials. The criterion is
+once per subject and seed, C = PROBE_C, features standardised on the subject's trials so
+that the loss does not follow their scale), scored on its other trials. The criterion is
 the same for every arm, with or without a shared head, so that the arms compared are
-tuned for the same task. Loss, accuracy and F1 are averaged over these subjects and
+tuned for the same task. TS+LR is the exception: its features do not depend on its C,
+so a probe could not choose C, and its pooled model is scored as it is (zero-shot). Loss, accuracy and F1 are averaged over these subjects and
 replace the validation metrics of the sources: they drive the schedule, early stopping,
 the reported epoch or round, and the selection of the hyperparameters. The sources keep
 their validation trials, unused for selection.
@@ -387,9 +389,9 @@ def fit_head(F: np.ndarray, y: np.ndarray, n_classes: int, W0: np.ndarray,
         W, b = theta[:-n_classes].reshape(n_classes, d), theta[-n_classes:]
         z = X @ W.T + b
         z = z - z.max(axis=1, keepdims=True)
-        p = np.exp(z)
-        p /= p.sum(axis=1, keepdims=True)
-        f = -np.mean(np.log(p[np.arange(len(Y)), Y])) + lam * np.sum((W - W0) ** 2)
+        logp = z - np.log(np.exp(z).sum(axis=1, keepdims=True))
+        p = np.exp(logp)
+        f = -np.mean(logp[np.arange(len(Y)), Y]) + lam * np.sum((W - W0) ** 2)
         G = (p - onehot) / len(Y)
         gW = G.T @ X + 2.0 * lam * (W - W0)
         return f, np.concatenate([gW.ravel(), G.sum(axis=0)])
@@ -450,12 +452,14 @@ def _dataset(config, X, y):
 
 
 def features(model, ds, device) -> np.ndarray:
-    """Inputs of the classifier head over `ds`, the model in evaluation mode."""
+    """Inputs of the classifier head over `ds`, the model in evaluation mode (its mode
+    restored after)."""
     import torch
     from torch.utils.data import DataLoader
     out: List[Any] = []
     handle = model.classifier.register_forward_pre_hook(
         lambda _m, args: out.append(args[0].detach().double().cpu()))
+    was_training = model.training
     model.eval()
     try:
         with torch.no_grad():
@@ -463,6 +467,7 @@ def features(model, ds, device) -> np.ndarray:
                 model(x.to(device))
     finally:
         handle.remove()
+        model.train(was_training)
     return torch.cat(out).reshape(len(ds), -1).numpy()
 
 
@@ -591,7 +596,8 @@ def probe_split(y: np.ndarray, n: int, seed: int) -> Tuple[np.ndarray, np.ndarra
 def subject_validation(model, held: Sequence[Held], config, device) -> Dict[str, float]:
     """Validation loss, accuracy and F1 of `model` on the held-out subjects (module
     docstring, Validation): each subject's own statistics, a new head fitted on PROBE_N
-    labeled trials per class (C = PROBE_C), scored on its other trials. The same
+    labeled trials per class (C = PROBE_C) on standardised features, scored on its
+    other trials. The same
     criterion for every arm, with or without a shared head. Means over the subjects."""
     from rfl.utils.metrics import macro_f1
     has_bn = bool(config.has_batch_norm())
@@ -603,6 +609,9 @@ def subject_validation(model, held: Sequence[Held], config, device) -> Dict[str,
             h.probe = probe_split(np.asarray(h.y), PROBE_N, _cv_seed(config, h.subject))
         m = recalibrated(model, h.ds, device) if has_bn else model
         F, y = features(m, h.ds, device), np.asarray(h.y)
+        # Features standardised on all the subject's trials (unlabeled), so that the
+        # probe's loss does not follow the scale of the features.
+        F = (F - F.mean(0)) / (F.std(0) + 1e-8)
         lab, scored = h.probe
         d = F.shape[1]
         W, b = fit_head(F[lab], y[lab], n_classes, np.zeros((n_classes, d)),

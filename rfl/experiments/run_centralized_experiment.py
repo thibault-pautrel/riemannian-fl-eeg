@@ -421,19 +421,22 @@ def run_centralized_experiment(
         # Exact running statistics of the batch norms (rfl/models/bn_recalibration.py)
         # of the reported model, then its validation metrics. The reported validation
         # field (final_* with report 'last', best_* with 'selected') takes the new values.
+        # With validation subjects, the validation recomputes the statistics on each
+        # subject: the recalibration cannot change it, and only the statistics of the
+        # sources (the targets' 'none') change.
         from rfl.models.bn_recalibration import recalibrate
-        evaluate = ((lambda: val_fn(model)[:2]) if val_fn
-                    else (lambda: _evaluate(model, val_loader, criterion, device)))
-        loss0, acc0 = evaluate()
+        if val_fn is None:
+            loss0, acc0 = _evaluate(model, val_loader, criterion, device)
         recalibrate(model, train_loader, device)
-        loss, acc = evaluate()
-        val_before_recalibration = {'val_acc': acc0, 'val_loss': loss0}
-        prefix = 'final' if str(config.report_rule) == 'last' else 'best'
-        training_results[f'{prefix}_val_acc'] = acc
-        training_results[f'{prefix}_val_loss'] = loss
+        if val_fn is None:
+            loss, acc = _evaluate(model, val_loader, criterion, device)
+            val_before_recalibration = {'val_acc': acc0, 'val_loss': loss0}
+            prefix = 'final' if str(config.report_rule) == 'last' else 'best'
+            training_results[f'{prefix}_val_acc'] = acc
+            training_results[f'{prefix}_val_loss'] = loss
+            print(f"[BN] running statistics recalibrated on the training data: val acc "
+                  f"{acc0:.4f} -> {acc:.4f}")
         torch.save(model.state_dict(), os.path.join(save_dir, 'model_recalibrated.pt'))
-        print(f"[BN] running statistics recalibrated on the training data: val acc "
-              f"{acc0:.4f} -> {acc:.4f} (model saved to model_recalibrated.pt)")
     target_metrics = None
     if info.get('targets') and config.target_ns:
         # New subjects (rfl/experiments/cross_subject.py): the reported model, adapted.

@@ -161,9 +161,11 @@ Does a model trained on some subjects generalise to a subject that training neve
   batch-norm statistics recomputed on each subject's trials, a new head fitted on 5
   labeled trials per class (drawn once per subject and seed), scored on the subject's
   other trials. The criterion is the same for every arm, with or without shared head.
-  The mean over these subjects replaces the validation of the sources: it drives the
-  schedule, early stopping, the reported round and every hyperparameter choice. TS+LR
-  chooses its C on them too.
+  The features are standardised on the subject's trials, so that the probe's loss does
+  not follow their scale. The mean over these subjects replaces the validation of the
+  sources: it drives the schedule, early stopping, the reported round and every
+  hyperparameter choice. TS+LR chooses its C on them too, zero-shot: its features do
+  not depend on C, so a probe could not choose it.
 - Nested tuning. Every fold is calibrated and tuned on its own validation subjects, and
   its ReEig floors leave out its targets and validation subjects. The BiMap dimension
   comes from the batch-norm study, except for Liu2024, where each fold chooses it

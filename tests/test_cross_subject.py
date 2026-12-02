@@ -660,7 +660,9 @@ def test_centralized_run_selects_on_the_validation_subjects(fake_moabb, tmp_path
     r = json.loads((out / "centralized_results.json").read_text())
     d = r["dataset"]
     assert d["train_samples"] + d["val_samples"] + d["test_samples"] == 2 * 4 * PER_CLASS
-    assert r["training"]["before_recalibration"] is not None
+    assert r["training"]["bn_recalibrated"]
+    assert r["training"]["before_recalibration"] is None     # the validation re-estimates
+    assert (out / "model_recalibrated.pt").exists() and not (out / "checkpoints").exists()
 
 
 def test_tslr_chooses_C_on_the_validation_subjects(fake_moabb, tmp_path, monkeypatch):
