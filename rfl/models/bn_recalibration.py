@@ -55,7 +55,7 @@ def batchnorm_layers(model: nn.Module, loader) -> List[tuple]:
     try:
         with torch.no_grad():
             x, _ = next(iter(loader))
-            model(x[:2])
+            model(x[:2].to(next(model.parameters()).device))
     finally:
         for h in hooks:
             h.remove()
