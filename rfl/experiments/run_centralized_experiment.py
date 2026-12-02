@@ -15,7 +15,8 @@ Reads:
     rfl/data/synthetic.py.
 
 Writes, in <save-root>/<experiment-name>/<run-name> or --save-dir:
-    config.json, environment.json, checkpoints/, the evaluator outputs and
+    config.json, environment.json, model.pt (model_recalibrated.pt with
+    --bn-recalibrate), the evaluator outputs and
     centralized_results.json (metrics and training histories).
 
 Usage (from any folder once the repository is installed, see README):
@@ -29,6 +30,7 @@ Requirements: MOABB for real EEG. A GPU is used when available.
 
 import json
 import os
+import shutil
 import warnings
 from typing import Any, Dict, List, Tuple
 
@@ -133,6 +135,14 @@ def prepare_centralized_data(
     given = (trial_split(dataset_name, y, subject_of, val_size, test_size, data_split_seed,
                          mode, config.test_split_seed)
              if mode != "global" else None)
+    if config is not None and config.eegnet_euclidean_alignment:
+        # As the federated runs: a source on its training trials, a new subject on all.
+        from rfl.data.data_utils import euclidean_alignment
+        tr0 = (given or trial_split(dataset_name, y, subject_of, val_size, test_size,
+                                    data_split_seed))[0]
+        new = list(config.target_subjects) + list(config.val_subjects)
+        X = euclidean_alignment(X, subject_of,
+                                np.isin(np.arange(len(y)), tr0) | np.isin(subject_of, new))
     split_data = create_splits(
         X=X,
         y=y,
@@ -375,7 +385,7 @@ def run_centralized_experiment(
         """Validation on the validation subjects (rfl/experiments/cross_subject.py):
         it replaces the validation trials of the sources for every decision."""
         from rfl.experiments.cross_subject import subject_validation
-        v = subject_validation(m, info['held'], config, device, shared_head=True)
+        v = subject_validation(m, info['held'], config, device)
         return v['loss'], v['acc'], {'f1_macro': v['f1']}
     val_fn = held_validation if info.get('held') else None
 
@@ -499,6 +509,11 @@ def run_centralized_experiment(
     results_path = os.path.join(save_dir, 'centralized_results.json')
     with open(results_path, 'w') as f:
         json.dump(final_results, f, indent=2)
+    # The checkpoints only serve to resume an interrupted run: the reported model is
+    # kept, the rest removed.
+    if not config.spdnet_bn_recalibrate:
+        torch.save(model.state_dict(), os.path.join(save_dir, 'model.pt'))
+    shutil.rmtree(checkpoint_dir, ignore_errors=True)
     
     print(f"\n{'='*70}")
     print("Centralized Experiment Complete!")
@@ -593,6 +608,10 @@ def _build_arg_parser():
                    choices=["none", "batch"],
                    help="EEGNet normalisation: 'none' (no normalisation layer) or "
                         "'batch' (original architecture). Ignored for spdnet.")
+    p.add_argument("--euclidean-alignment", action="store_true",
+                   help="EEGNet: Euclidean alignment of each subject's raw trials (He & "
+                        "Wu, 2019) on its training trials, or all its trials for a new "
+                        "subject.")
     p.add_argument("--eegnet-input-norm", default="per_trial",
                    choices=["per_trial", "per_trial_global"],
                    help="EEGNet input standardisation, per trial: each channel on its own "
@@ -679,6 +698,9 @@ def _add_spd_bn_args(p) -> None:
     p.add_argument("--input-batch-norm", action="store_true",
                    help="SPDNet: one more SPD batch norm on the input, before the first "
                         "BiMap (needs --use-batch-norm). Kept on each client under FedBN.")
+    p.add_argument("--bn-recentre", action="store_true",
+                   help="SPDNet: every block batch norm a pure re-centring (bias fixed at "
+                        "I). A new subject then needs only its own statistics.")
     p.add_argument("--bn-recalibrate", action="store_true",
                    help="After training, set the running statistics of every batch norm "
                         "(SPD batch norm, EEGNet BatchNorm) to the exact statistics of its "
@@ -694,7 +716,8 @@ def _spd_bn_config(args) -> dict:
                 spdnet_bn_norm_and_bias_mode=args.bn_norm_and_bias_mode,
                 spdnet_bn_position=args.bn_position,
                 spdnet_bn_recalibrate=args.bn_recalibrate,
-                spdnet_input_batch_norm=args.input_batch_norm)
+                spdnet_input_batch_norm=args.input_batch_norm,
+                spdnet_bn_recentre=args.bn_recentre)
 
 
 def apply_defaults(args, src: str):
@@ -782,6 +805,7 @@ def config_from_args(args, src: str) -> ExperimentConfig:
         model_type=args.model, spdnet_hidden_dim=args.hidden_dim,
         eegnet_norm_type=args.eegnet_norm_type,
         normalization_type=args.eegnet_input_norm,
+        eegnet_euclidean_alignment=args.euclidean_alignment,
         spdnet_use_batch_norm=args.use_batch_norm, spdnet_epsilon=args.epsilon,
         **_spd_bn_config(args),
         spdnet_trace_normalize=args.trace_normalize,

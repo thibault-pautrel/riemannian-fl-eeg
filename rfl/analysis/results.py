@@ -142,6 +142,8 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
     per = [x for x in (final.get("per_client_test_acc") or []) if x is not None]
     info = r.get("fl_info") or {}
     red = info.get("reduced_clients") or list(range(len(per)))
+    subj = {k: v for k, v in (final.get("per_subject_test_acc") or {}).items()
+            if v is not None}
 
     def on_reduced(values) -> float:
         v = [values[i] for i in red if values and i < len(values) and values[i] is not None]
@@ -151,7 +153,11 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
         "kind": "federated",
         "aggregation": cfg.get("fl_aggregation"),
         "scope": scope_name(cfg),
+        # 'pooled': every subject in one client, a batch norm per subject
+        # (plans/mi_spdnet_bn_pooled.py).
         "clients": (None if cfg.get("data_path")
+                    else "pooled" if cfg.get("fl_bn_per_subject")
+                    and len(info.get("client_subjects") or [0, 0]) == 1
                     else cfg.get("fl_client_partition", "subject")),
         "participation": _num(cfg.get("fl_client_fraction", 1.0)),
         "eps": _num(cfg.get("dp_target_eps")) if private else math.nan,
@@ -167,7 +173,9 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
         "last_test_acc": _num(last.get("global_test_acc")),
         "val_acc": _num(final.get("global_val_acc")),
         "val_loss": _num(final.get("global_val_loss")),
-        "client_mean_acc": _num(np.mean(per)) if per else math.nan,
+        # A single client of several subjects: the mean over its subjects.
+        "client_mean_acc": (_num(np.mean(list(subj.values()))) if subj and len(per) == 1
+                            else _num(np.mean(per)) if per else math.nan),
         "client_min_acc": _num(np.min(per)) if per else math.nan,
         "refit_test_acc": _num(pers.get("personalized_test_acc")),
         "refit_test_f1": _num(pers.get("personalized_test_f1")),
@@ -331,8 +339,9 @@ def subject_rows(df: pd.DataFrame) -> pd.DataFrame:
     (``refit_acc``), and ``reduced`` (the subject's client is among the reduced clients
     of a data-quantity run).
 
-    A federated or TS+LR run gives one row per client of one subject (subject clients;
-    an IID client mixes subjects and gives none). A centralised run gives one row per
+    A federated or TS+LR run gives one row per client of one subject, and one per
+    subject of a client of several subjects when the run recorded them
+    (final_metrics.per_subject_test_acc). An IID client mixes subjects and gives none. A centralised run gives one row per
     subject when it recorded ``test_metrics.per_subject_acc`` (runs before that field:
     none). This is the unit of the paired tests over subjects (rfl/analysis/stats.py).
     """
@@ -354,7 +363,13 @@ def subject_rows(df: pd.DataFrame) -> pd.DataFrame:
             continue
         info = res.get("fl_info") or {}
         subjects = info.get("client_subjects") or []
-        acc = (res.get("final_metrics") or {}).get("per_client_test_acc") or []
+        final = res.get("final_metrics") or {}
+        acc = final.get("per_client_test_acc") or []
+        # Clients of several subjects: the accuracy of each subject, when recorded.
+        rows += [{**ident, "subject": int(s), "acc": a, "refit_acc": None,
+                  "reduced": True}
+                 for s, a in (final.get("per_subject_test_acc") or {}).items()
+                 if a is not None]
         refit = ((res.get("personalized_metrics") or {})
                  .get("personalized_per_client_test_acc") or [])
         red = set(info.get("reduced_clients") or range(len(acc)))

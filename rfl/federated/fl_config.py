@@ -449,10 +449,13 @@ class FLConfig(ExperimentConfig):
             raise ValueError("client-level DP averages the updates with uniform weights: "
                              "weights proportional to the client sizes would release "
                              "them and change the sensitivity. Drop --weight-by-samples.")
-        if self.target_subjects and self.has_batch_norm():
+        if self.target_subjects and self.has_batch_norm() and not (
+                self.model_type.lower() == 'spdnet' and self.spdnet_bn_recentre):
             raise ValueError("client-level DP with target subjects and a batch norm: the "
                              "model of a new subject combines the local batch norms of "
-                             "the clients, which are not private")
+                             "the clients, which are not private. With --bn-recentre "
+                             "every batch norm is a re-centring: a new subject then uses "
+                             "its own statistics only.")
         if self.dp_accounting != "ours" or self.dp_compare_prirfed:
             raise ValueError("dp_accounting='prirfed' and dp_compare_prirfed are "
                              "record-level comparisons")

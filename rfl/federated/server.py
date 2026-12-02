@@ -180,6 +180,8 @@ class FLServer:
             'avg_test_acc': [], 'std_test_acc': [],
             'avg_test_f1': [], 'std_test_f1': [],
             'per_client_test_acc': [], 'per_client_test_f1': [],
+            # clients of several subjects: {subject: test accuracy}
+            'per_subject_test_acc': [],
             'per_client_val_acc': [],
             # local-only mode: clients still training, and per-client learning rates
             'n_active_clients': [], 'per_client_lr': [],
@@ -596,6 +598,8 @@ class FLServer:
         for key, value in metrics.items():
             self.round_history.setdefault(key, []).append(value)
         self.round_history['per_client_test_acc'].append([float(a) for a in test_accs])
+        if ev.get('subject_test_accs'):
+            self.round_history['per_subject_test_acc'].append(ev['subject_test_accs'])
         self.round_history['per_client_test_f1'].append([float(f) for f in test_f1s])
         self.round_history['per_client_val_acc'].append([float(a) for a in val_accs])
 
@@ -674,8 +678,7 @@ class FLServer:
                    else [1.0] * len(clients))
         model = new_subject_model(clients, state or self.global_state_dict, weights)
         try:
-            return subject_validation(model, self.held, self.config, self.device,
-                                      shared_head=not self.config.fl_local_fc)
+            return subject_validation(model, self.held, self.config, self.device)
         except Exception:
             if not self.client_dp:
                 raise
@@ -707,6 +710,7 @@ class FLServer:
         val_accs, val_f1s, val_losses, val_sizes = [], [], [], []
         test_accs, test_f1s, test_losses, test_sizes = [], [], [], []
         val_preds, val_labels, test_preds, test_labels = [], [], [], []
+        subject_accs: Dict[str, float] = {}     # subjects of multi-subject clients
 
         for client in clients:                 # every client, not just the participants
             # In local-only mode the global state is never updated.
@@ -732,6 +736,13 @@ class FLServer:
 
             val_preds.extend(v['predictions']);  val_labels.extend(v['labels'])
             test_preds.extend(t['predictions']); test_labels.extend(t['labels'])
+            subs = getattr(client, 'test_subjects', None)
+            if (subs is not None and self.config.fl_client_partition == 'subject'
+                    and len(np.unique(subs)) > 1
+                    and len(subs) == len(t['predictions'])):
+                hit = np.asarray(t['predictions']) == np.asarray(t['labels'])
+                subject_accs.update({str(s): float(hit[subs == s].mean())
+                                     for s in np.unique(subs)})
 
         # Pooled estimators. Clients report mean losses, so the pooled loss is
         # sum_i n_i L_i / sum_i n_i.
@@ -754,6 +765,7 @@ class FLServer:
             'global_val_acc': global_val_acc, 'global_val_f1': global_val_f1,
             'global_val_loss': global_val_loss, 'global_test_acc': global_test_acc,
             'global_test_f1': global_test_f1, 'global_test_loss': global_test_loss,
+            'subject_test_accs': subject_accs,
         }
 
     # ------------------------------------------------------------------ #
@@ -980,6 +992,15 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
               f"val={len(val_idx)} test={len(test_idx)} (matches centralized)")
 
     meta = meta_all.reset_index(drop=True)
+    if getattr(config, "eegnet_euclidean_alignment", False):
+        # Reference of a subject: its training trials, or all its trials (unlabeled) for
+        # a new subject (target, validation subject).
+        new = list(config.target_subjects or []) if config.target_role == 'adapt' else []
+        new += list(getattr(config, "val_subjects", None) or [])
+        subj = meta['subject'].to_numpy()
+        ref = np.isin(np.arange(len(y_all)), train_idx) | np.isin(subj, new)
+        from rfl.data.data_utils import euclidean_alignment
+        X_all = euclidean_alignment(X_all, subj, ref)
     targets, held = [], []
     if config.target_subjects and config.target_role == 'adapt':
         held = split_held(X_all, y_all, meta['subject'].to_numpy(), config)

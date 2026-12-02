@@ -89,6 +89,7 @@ Reference: https://github.com/Yet-Another-Research-Organisation/yetanotherspdnet
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import warnings
 from typing import List, Optional, Sequence
@@ -107,6 +108,15 @@ logger = logging.getLogger(__name__)
 # logs). Silenced here without touching the library: formatting the tensors took 20 to
 # 30 % of a step. The computation is unchanged.
 _spd_linalg.print = lambda *args, **kwargs: None
+
+
+@contextlib.contextmanager
+def _seeded(seed: int):
+    """Seed the global RNGs (CPU and CUDA) inside the block, restore them after."""
+    devices = list(range(torch.cuda.device_count())) if torch.cuda.is_available() else []
+    with torch.random.fork_rng(devices=devices):
+        torch.manual_seed(seed)
+        yield
 
 try:
     from yetanotherspdnet.nn import BiMap, LogEig, ReEig, Vech
@@ -230,6 +240,8 @@ if SPDNET_AVAILABLE:
             use_batch_norm: Add one SPD batch norm per block (module docstring). Not
                 allowed under record-level DP, because its running mean would be
                 updated on the private batch (rfl/federated/privacy/dp_grad.py).
+            bn_recentre: Freeze the bias of every block batch norm at I: each is a pure
+                re-centring, as the input batch norm.
             input_batch_norm: Add an SPD batch norm on the input, before the first
                 BiMap (module docstring). Needs `use_batch_norm`.
             epsilons: ReEig threshold per block, strictly increasing. A scalar is
@@ -256,6 +268,7 @@ if SPDNET_AVAILABLE:
             hidden_dims=16,
             use_batch_norm: bool = False,
             input_batch_norm: bool = False,
+            bn_recentre: bool = False,
             epsilons=1e-4,
             seed: Optional[int] = 42,
             trace_normalize: bool = True,
@@ -293,6 +306,8 @@ if SPDNET_AVAILABLE:
             if use_batch_norm and not BATCHNORM_AVAILABLE:
                 warnings.warn("BatchNormSPDMean requested but unavailable; disabling.")
                 use_batch_norm = False
+            if bn_recentre and not use_batch_norm:
+                raise ValueError("bn_recentre needs use_batch_norm")
             if input_batch_norm and not use_batch_norm:
                 raise ValueError("input_batch_norm needs use_batch_norm: the input layer "
                                  "takes the options of the block layers")
@@ -337,8 +352,7 @@ if SPDNET_AVAILABLE:
                 # The parametrization draws the completion of its base point from the
                 # global RNG: a fixed seed keeps it reproducible and leaves the global
                 # stream (data order) as in 'projection' mode.
-                with torch.random.fork_rng(devices=[]):
-                    torch.manual_seed(0 if seed is None else seed)
+                with _seeded(0 if seed is None else seed):
                     bimap = BiMap(n_in=n_in, n_out=h,
                                   parametrized=(stiefel == "trivialization"),
                                   dtype=torch.float32, generator=generator)
@@ -358,6 +372,15 @@ if SPDNET_AVAILABLE:
             if self.batch_norm_in is not None:      # a re-centring: bias fixed at I
                 for p in self.batch_norm_in.parameters():
                     p.requires_grad_(False)
+            # bn_recentre: every block batch norm a pure re-centring too. A new subject
+            # then needs nothing from the clients but the shared weights: its own
+            # statistics normalise it (client-level DP across subjects).
+            self.bn_recentre = bool(bn_recentre)
+            if self.bn_recentre:
+                for i in range(self.depth):
+                    bn = getattr(self, "batch_norm" + ("" if i == 0 else f"_{i+1}"))
+                    for p in bn.parameters():
+                        p.requires_grad_(False)
 
             self.logeig = LogEig()
             self.vech = Vech()
@@ -459,8 +482,7 @@ if SPDNET_AVAILABLE:
                     if k.startswith(f"{n}.parametrizations.weight."):
                         sd.setdefault(k, v)
             result = super().load_state_dict(sd, strict=strict, assign=assign)
-            with torch.no_grad(), torch.random.fork_rng(devices=[]):
-                torch.manual_seed(0)
+            with torch.no_grad(), _seeded(0):
                 for n, w in weights.items():
                     bimap = getattr(self, n)
                     ref = bimap.parametrizations.weight.original
@@ -521,6 +543,7 @@ if SPDNET_AVAILABLE:
         hidden_dim: Optional[int] = None,
         use_batch_norm: bool = False,
         input_batch_norm: bool = False,
+        bn_recentre: bool = False,
         epsilon: float = 1e-4,
         seed: Optional[int] = 42,
         trace_normalize: bool = True,
@@ -543,6 +566,7 @@ if SPDNET_AVAILABLE:
                 max(2, n_channels // 2).
             use_batch_norm: See `SPDNet`.
             input_batch_norm: See `SPDNet`.
+            bn_recentre: See `SPDNet`.
             epsilon: ReEig threshold, broadcast to every block when `epsilons` is
                 not given.
             seed: See `SPDNet`.
@@ -580,6 +604,7 @@ if SPDNET_AVAILABLE:
         return SPDNet(
             input_dim=n_channels, n_classes=n_classes, hidden_dims=dims,
             use_batch_norm=use_batch_norm, input_batch_norm=input_batch_norm,
+            bn_recentre=bn_recentre,
             epsilons=eps, seed=seed,
             trace_normalize=trace_normalize, track_clipping=track_clipping,
             strict_epsilons=strict_epsilons, **bn_options,

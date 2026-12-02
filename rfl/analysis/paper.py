@@ -53,7 +53,7 @@ from rfl.analysis.tikz import grid_figure
 
 MODELS = {"spdnet": "SPDNet", "eegnet": "EEGNet"}
 HEADS = {"local": "Local", "fedper": "FedPer", "shared": "Shared head",
-         "central": "Centralised"}
+         "central": "Centralised", "pooled": "Pooled, BN per subject"}
 NORMS = {"nobn": "no BN", "bn": "BN (FedBN)", "shared": "shared BN"}
 # Colour: paradigm and head. Line and mark: normalisation.
 COLOURS = {"rflLocal": "EB6834", "rflShared": "2A78D6", "rflFedper": "1BAF7A"}
@@ -147,6 +147,8 @@ def bn_table(cells: pd.DataFrame) -> List[str]:
              + " \\\\", "\\midrule"]
     groups = [(c, ["local", "fedper", "shared"])
               for c in ("subject", "iid") if c in set(cells.clients)]
+    if "pooled" in set(cells.clients):
+        groups.append(("pooled", ["shared"]))
     if "central" in set(cells.clients):
         groups.append(("central", ["central"]))
     for gi, (clients, heads) in enumerate(groups):
@@ -162,7 +164,8 @@ def bn_table(cells: pd.DataFrame) -> List[str]:
             if all(p == "--" for p in parts):
                 continue
             name = "" if not first else {"subject": "subject", "iid": "IID",
-                                         "central": "--"}[clients]
+                                         "central": "--",
+                                         "pooled": "pooled, BN per subject"}[clients]
             lines.append(f"{name} & {HEADS[head]} & " + " & ".join(parts) + " \\\\")
             first = False
     lines += ["\\bottomrule", "\\end{tabular}"]
@@ -177,6 +180,10 @@ def client_details(df: pd.DataFrame) -> pd.DataFrame:
             res = json.load(f)
         subjects = (res.get("fl_info") or {}).get("client_subjects") or []
         acc = (res.get("final_metrics") or {}).get("per_client_test_acc") or []
+        per_subject = (res.get("final_metrics") or {}).get("per_subject_test_acc") or {}
+        if len(acc) == 1 and per_subject:        # one client of every subject (pooled)
+            subjects = [[s] for s in per_subject]
+            acc = list(per_subject.values())
         for i, a in enumerate(acc):
             s = subjects[i] if i < len(subjects) else []
             rows.append({"arm": r.arm, "model": r.model, "arch": r.arch,
@@ -196,15 +203,18 @@ def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
     from scipy.stats import t as student, wilcoxon
 
     from rfl.analysis.stats import holm_bonferroni
-    d = det[det.clients == "subject"].copy()
+    d = det[det.clients.isin(["subject", "pooled"])].copy()
     if d.empty:
         return pd.DataFrame()
     d["norm"] = d.arch.map(norm_of)
     d["head"] = d.scope.str.replace("+refit", "", regex=False)
+    d.loc[d.clients == "pooled", "head"] = "pooled"
     acc = d.groupby(["model", "head", "norm", "subjects"]).test_acc.mean()
     pairs = [((h, n), ("local", n)) for h in ("fedper", "shared") for n in NORMS]
     pairs += [((h, n), (h, "nobn")) for h in ("local", "fedper", "shared")
               for n in ("bn", "shared")]
+    # FedBN against the pooled reference with a batch norm per subject.
+    pairs += [(("shared", "bn"), ("pooled", "bn")), (("fedper", "bn"), ("pooled", "bn"))]
     rows = []
     for m in MODELS:
         group = []
@@ -541,7 +551,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         old.unlink()                    # a study without runs leaves no stale file
     details = []
 
-    bn = final_runs(root, a.dataset, ("bn", "bn_eegnet"))
+    bn = final_runs(root, a.dataset, ("bn", "bn_eegnet", "bn_pooled", "bn_pooled_eegnet"))
     if bn is not None:
         _write(out / "tab_bn.tex", bn_table(bn_cells(bn)))
         det = client_details(bn)

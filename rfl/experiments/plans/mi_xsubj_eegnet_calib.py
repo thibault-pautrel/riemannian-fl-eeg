@@ -1,6 +1,7 @@
 """Cross-subject study, step 1 (EEGNet): calibration of the momentum, per fold.
 
-The protocol of mi_eegnet_bn_calib on each fold of mi_xsubj: stage 1 tunes the learning
+The protocol of mi_eegnet_bn_calib on each fold of mi_xsubj, with Adam and the per-trial
+normalisation over all channels (per_trial_global): stage 1 tunes the learning
 rate and the batch size of the centralised EEGNet with BatchNorm (with
 --bn-recalibrate, as the arms), stage 2 the momentum of its running statistics, on the
 validation subjects of the fold. EEGNet has no ReEig
@@ -10,10 +11,14 @@ Runs per fold: 36 + 9, plus the extensions.
 """
 
 from rfl.experiments import cross_subject as xs
-from rfl.experiments.plans.mi_eegnet_bn_calib import BN, TRAINING
+from rfl.experiments.plans.mi_eegnet_bn_calib import BN
 from rfl.experiments.plans.mi_spdnet_bn_calib import (
-    BUDGET, EXTEND, FINAL_SEEDS, LR, MOMENTUM, SETTINGS, SWEEP_SEEDS)
-from rfl.experiments.plans.mi_xsubj_calib import DATASET, FOLDS
+    BUDGET, EXTEND, FINAL_SEEDS, MOMENTUM, SCHEDULE, SETTINGS, SWEEP_SEEDS)
+from rfl.experiments.plans.mi_xsubj_calib import DATASET, FOLDS, LR
+
+# Adam as SPDNet, and the per-trial normalisation over all channels, which keeps the
+# relative power of the channels (the motor-imagery feature SPDNet sees).
+TRAINING = ("--optimizer", "adam", "--eegnet-input-norm", "per_trial_global") + SCHEDULE
 from rfl.experiments.protocol import Protocol, Variant
 
 NAME = f"mi_{DATASET}_xsubj_eegnet_calib"

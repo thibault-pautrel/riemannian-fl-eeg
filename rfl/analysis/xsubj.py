@@ -16,37 +16,41 @@ A row of the long table is one (run, target, N, stats, head):
 
     model    spdnet | eegnet | tslr
     source   central | pooled (the sources in one client, statistics per subject) |
-             shared | fedper | local (the target alone on its N trials) | tslr
+             shared | fedper | tslr
     norm     fedbn | shared (shared batch norm) | '-' (no client)
-    input    bn | inbn (input batch norm) | '-'
+    input    bn | inbn (SPDNet input batch norm) | rc (inbn, every batch norm a
+             re-centring) | ea (EEGNet Euclidean alignment) | '-'
     k        subjects per source client: '1', '5', 'all' (pooled), '-'
     train    client | subject: running statistics of the sources per client or per
              subject (--bn-per-subject), '-'
     stats    none | pool | client | labeled: the statistics (TS+LR: the re-centring)
              given to the target
-    head     shared | shared_ft | local | scratch (local arms) | pooled | pooled_plus
+    head     shared | shared_ft | local | pooled | pooled_plus
              (TS+LR)
 
-Primary adaptation (`PRIMARY`): without labels (N = 0) the statistics of the target's
-own trials and the shared head; with N labeled trials per class, the statistics of
-these trials and a new head. The paired tests compare one factor at a time, at the
+Primary adaptation (`PRIMARY`): the statistics of the target's own trials (all of them,
+unlabeled), with the shared head without labels (N = 0), with a new head fitted on N
+labeled trials per class (N > 0). The paired tests compare one factor at a time, at the
 primary adaptation unless said otherwise:
 
     recalibration  primary statistics - those of the sources ('none'), same head
     new head       new head - refitted shared head (N > 0)
     stats          new client ('client') - target alone ('pool'), every head
-    input          inbn - bn
+    input          inbn - bn, rc - inbn (SPDNet), ea - bn (EEGNet)
     train          statistics per subject - per client (k > 1)
     k              k > 1 - 1 (statistics per client)
     norm           FedBN - shared batch norm (k = 1)
     pooled         federated arm - pooled arm of the same input
     central        federated arm - centralised (input bn)
-    scratch        arm - target alone on its N trials (N > 0)
 
-Wilcoxon signed-rank over the target subjects (accuracies averaged over the seeds),
-Holm within each network, comparison and N. The subjects of a fold share their trained
-models: the tests also give the share of folds whose mean difference is positive. With
-9 or 10 targets the smallest exact p-value is 2 / 2^9 or 2 / 2^10.
+The unit of the tests is the fold. The targets of a fold share their trained models,
+hyperparameters and validation subjects, so their differences are correlated: a test
+over the subjects would be anticonservative (a simulated type I error of 0.08 to 0.25
+at the 0.05 level). A subject's accuracy is averaged over its seeds, the differences
+over the subjects of each fold, then a Wilcoxon signed-rank test runs over the folds
+(9 or 10; one subject per fold for BNCI2014_001 and Weibo2014), Holm within each
+network, comparison and N. The smallest exact p-value is then 2 / 2^9 or 2 / 2^10.
+The win rate is over the subjects, folds_positive the share of folds improved.
 
 Writes to --out: xsubj_long.csv, xsubj_summary.csv, xsubj_tests.csv (one test per row),
 tab_xsubj_N<n>.tex (rows the source arms, columns the adaptations), tab_xsubj_tests.tex
@@ -71,21 +75,21 @@ import pandas as pd
 STUDIES = ("xsubj", "xsubj_eegnet", "xsubj_tslr")
 ARM = ["model", "source", "norm", "input", "k", "train"]
 KEY = ARM + ["stats", "head"]
-PRIMARY = {True: ("labeled", "local"), False: ("pool", "shared")}    # N > 0, N = 0
+PRIMARY = {True: ("pool", "local"), False: ("pool", "shared")}       # N > 0, N = 0
 MODELS = {"spdnet": "SPDNet", "eegnet": "EEGNet", "tslr": "TS+LR"}
 SOURCES = {"central": "Centralised", "pooled": "Pooled, BN per subject",
-           "shared": "Shared head", "fedper": "FedPer", "local": "Target alone",
+           "shared": "Shared head", "fedper": "FedPer",
            "tslr": "TS+LR"}
 STATS_ORDER = ["none", "pool", "client", "labeled", ""]
 HEADS = {"shared": "as trained", "shared_ft": "refitted", "local": "new",
-         "scratch": "from scratch", "pooled": "sources", "pooled_plus": "sources + target"}
+         "pooled": "sources", "pooled_plus": "sources + target"}
 # The TS+LR heads in the columns of the networks: the source model as trained, refitted
 # with the target's trials, or a model of the target alone.
 TSLR_COLUMN = {"pooled": "shared", "pooled_plus": "shared_ft", "local": "local"}
 FAMILIES = ["recalibration", "new head", "stats", "input", "train", "k", "norm",
-            "pooled", "central", "scratch"]
+            "pooled", "central"]
 COLOURS = {"rflBn": "2A78D6", "rflInbn": "1BAF7A", "rflShBn": "8E44AD",
-           "rflLocal": "EB6834", "rflTslr": "52514E"}
+           "rflTslr": "52514E"}
 
 
 def primary(n: int) -> tuple:
@@ -102,11 +106,11 @@ def _arm(cfg: dict, res: dict, central: bool) -> dict:
     model = str(cfg.get("model_type", "spdnet")).lower()
     if model == "tslr":
         return dict(model="tslr", source="tslr", norm="-", input="-", k="-", train="-")
-    inp = "inbn" if cfg.get("spdnet_input_batch_norm") else "bn"
+    inp = ("rc" if cfg.get("spdnet_bn_recentre") else
+           "inbn" if cfg.get("spdnet_input_batch_norm") else
+           "ea" if cfg.get("eegnet_euclidean_alignment") else "bn")
     if central:
         return dict(model=model, source="central", norm="-", input=inp, k="-", train="-")
-    if cfg.get("fl_local_only"):
-        return dict(model=model, source="local", norm="-", input=inp, k="-", train="-")
     norm = "fedbn" if cfg.get("fl_fedbn", True) else "shared"
     train = "subject" if cfg.get("fl_bn_per_subject") else "client"
     if len((res.get("fl_info") or {}).get("client_subjects") or [0, 0]) == 1:
@@ -153,14 +157,6 @@ def records(files: Sequence[Path]):
                              "group": group.get(int(x["subject"])), "n": int(x["n"]),
                              "stats": x["stats"], "head": x["head"],
                              "acc": 100 * x["acc"]})
-        elif base["source"] == "local" and cfg.get("target_subjects"):
-            subs = (res.get("fl_info") or {}).get("client_subjects") or []
-            accs = (res.get("final_metrics") or {}).get("per_client_test_acc") or []
-            for s, a in zip(subs, accs):
-                assert len(s) == 1, f"{path}: a local client holds {s}"
-                rows.append({**base, "subject": int(s[0]), "group": None,
-                             "n": int(cfg.get("train_trials_per_class") or 0),
-                             "stats": "", "head": "scratch", "acc": 100 * a})
     cols = ["arm", "fold", "seed", "dataset", *KEY, "n", "subject", "group", "acc"]
     return pd.DataFrame(rows, columns=cols), pd.DataFrame(diverged, columns=[
         "arm", "fold", "seed", "dataset", *ARM])
@@ -209,7 +205,7 @@ def _contrasts(curves: pd.DataFrame):
 
     for _, r in curves.iterrows():
         a = r.to_dict()
-        if a["source"] in ("local", "tslr"):
+        if a["source"] == "tslr":
             continue
         n = a["n"]
         is_primary = (a["stats"], a["head"]) == primary(n)
@@ -222,8 +218,10 @@ def _contrasts(curves: pd.DataFrame):
             yield "stats", a, find({**a, "stats": "pool"})
         if not is_primary:
             continue
-        if a["input"] == "inbn":
+        if a["input"] in ("inbn", "ea"):
             yield "input", a, find({**a, "input": "bn"})
+        if a["input"] == "rc":
+            yield "input", a, find({**a, "input": "inbn"})
         if fed and a["train"] == "subject":
             yield "train", a, find({**a, "train": "client"})
         if fed and a["k"] not in ("1", "all") and a["train"] == "client":
@@ -236,10 +234,6 @@ def _contrasts(curves: pd.DataFrame):
             if a["input"] == "bn":
                 yield "central", a, find({**a, "source": "central", "norm": "-",
                                           "k": "-", "train": "-"})
-        if n > 0:
-            yield "scratch", a, find({**a, "source": "local", "norm": "-", "input": "bn",
-                                      "k": "-", "train": "-", "stats": "",
-                                      "head": "scratch"})
 
 
 def paired_tests(rec: pd.DataFrame, min_pairs: int = 6) -> pd.DataFrame:
@@ -258,21 +252,21 @@ def paired_tests(rec: pd.DataFrame, min_pairs: int = 6) -> pd.DataFrame:
         common = sorted(set(va.index) & set(vb.index))
         d = va.acc.loc[common].to_numpy() - vb.acc.loc[common].to_numpy()
         folds = va.fold.loc[common].to_numpy()
-        by_fold = [d[folds == f].mean() for f in np.unique(folds)]
+        by_fold = np.array([d[folds == f].mean() for f in np.unique(folds)])
         p = math.nan
-        if len(common) >= min_pairs:
+        if len(by_fold) >= min_pairs:
             try:
-                p = float(wilcoxon(d, zero_method="wilcox").pvalue)
+                p = float(wilcoxon(by_fold, zero_method="wilcox").pvalue)
             except ValueError:                     # every difference is zero
                 p = 1.0
         rows.append({"family": family, **{x: a[x] for x in KEY + ["n"]},
                      "vs": "/".join(HEADS.get(b[x], str(b[x])) for x in KEY
                                     if b[x] != a[x] and b[x] not in ("", "-")),
-                     "n_subjects": len(common),
+                     "n_subjects": len(common), "n_folds": len(by_fold),
                      "mean_diff": float(d.mean()) if len(d) else math.nan,
                      "win_rate": float(np.mean(d > 0)) if len(d) else math.nan,
-                     "folds_positive": float(np.mean(np.array(by_fold) > 0))
-                     if by_fold else math.nan,
+                     "folds_positive": float(np.mean(by_fold > 0))
+                     if len(by_fold) else math.nan,
                      "rank_biserial": rank_biserial(d) if len(d) else math.nan,
                      "p_value": p})
     t = pd.DataFrame(rows)
@@ -296,8 +290,9 @@ def arm_label(r) -> str:
     """Short label of a source arm (model excluded)."""
     if r["source"] == "tslr":
         return "TS+LR"
-    inp = ", input BN" if r["input"] == "inbn" else ""
-    if r["source"] in ("central", "pooled", "local"):
+    inp = {"inbn": ", input BN", "ea": ", Euclidean alignment",
+           "rc": ", re-centring BN"}.get(r["input"], "")
+    if r["source"] in ("central", "pooled"):
         return SOURCES[r["source"]] + inp
     norm = ", shared BN" if r["norm"] == "shared" else ""
     stats = ", BN per subject" if r["train"] == "subject" else ""
@@ -313,14 +308,14 @@ def tables(s: pd.DataFrame) -> Dict[int, List[str]]:
     """N -> one tabular: rows the source arms by network, columns the adaptations
     (statistics / head), mean $\\pm$ standard error over the subjects. For N > 0, the
     new head under every statistics and the other heads under the statistics of the
-    labeled trials (every adaptation in xsubj_summary.csv)."""
+    target's own trials (every adaptation in xsubj_summary.csv)."""
     out = {}
     heads = list(HEADS)
     for n, g in s.groupby("n"):
         col = [TSLR_COLUMN.get(r.head, r.head) if r.model == "tslr" else r.head
                for r in g.itertuples()]
-        if n > 0:     # the new head under every statistics, the others under 'labeled'
-            keep = [c in ("local", "scratch") or r.stats == "labeled"
+        if n > 0:     # the new head under every statistics, the others under 'pool'
+            keep = [c == "local" or r.stats == "pool"
                     for r, c in zip(g.itertuples(), col)]
             g, col = g[keep], [c for c, k in zip(col, keep) if k]
         g = g.assign(adapt=[f"{r.stats} / {HEADS[c]}" if r.stats else HEADS[c]
@@ -379,7 +374,7 @@ def tests_table(t: pd.DataFrame) -> List[str]:
 
 def _style(r) -> str:
     colour = ("rflShBn" if r["norm"] == "shared" else
-              "rflInbn" if r["input"] == "inbn" else "rflBn")
+              "rflInbn" if r["input"] in ("inbn", "ea", "rc") else "rflBn")
     dash = {"subject": "densely dotted"}.get(r["train"],
                                               "dashed" if r["k"] not in ("1", "-", "all")
                                               else "solid")
@@ -388,7 +383,7 @@ def _style(r) -> str:
 
 def figure(s: pd.DataFrame, path: Path) -> bool:
     """Accuracy against N at the primary adaptation: one panel per network and source,
-    one curve per arm, with the target alone and TS+LR (target only) as references."""
+    one curve per arm, with TS+LR (a model of the target alone) as reference."""
     from rfl.analysis.tikz import grid_figure
     prim = s[[(r.stats, r.head) == primary(r.n) for r in s.itertuples()]]
     ns = sorted(s.n.unique())
@@ -400,8 +395,7 @@ def figure(s: pd.DataFrame, path: Path) -> bool:
                 "err_lo": g.se.fillna(0).tolist(), "err_hi": g.se.fillna(0).tolist()}
 
     for m in ("spdnet", "eegnet"):
-        refs = [(s[(s.model == m) & (s.source == "local")], "rflLocal, thick, mark=o"),
-                (s[(s.model == "tslr") & (s["head"] == "local") & (s.stats == "labeled")],
+        refs = [(s[(s.model == "tslr") & (s["head"] == "local") & (s.stats == "pool")],
                  "rflTslr, thick, mark=diamond*")]
         for src in ("central", "pooled", "shared", "fedper"):
             sub = prim[(prim.model == m) & (prim.source == src)]
@@ -421,11 +415,11 @@ def figure(s: pd.DataFrame, path: Path) -> bool:
                            "series": out})
     if not panels:
         return False
-    legend = [("FedBN", "rflBn, line width=2pt"), ("input BN", "rflInbn, line width=2pt"),
+    legend = [("FedBN", "rflBn, line width=2pt"),
+              ("input BN / EA", "rflInbn, line width=2pt"),
               ("shared BN", "rflShBn, line width=2pt"), ("k = 1", "black!70, thick"),
               ("k = 5", "black!70, thick, dashed"),
               ("BN per subject", "black!70, thick, densely dotted"),
-              ("target alone", "rflLocal, thick, mark=o"),
               ("TS+LR, target only", "rflTslr, thick, mark=diamond*")]
     grid_figure(path, panels, legend, cols=min(4, len(panels)), legend_name="xsubjlegend",
                 colours=COLOURS, legend_columns=4, width="0.24\\linewidth",
@@ -470,8 +464,9 @@ def captions(out: Path) -> Dict[str, str]:
         "fig_xsubj": "Cross-subject study: test accuracy of the target subjects against "
                      "$N$ at the primary adaptation, mean and standard error over the "
                      "subjects.",
-        "tab_xsubj_tests": "Cross-subject study, paired Wilcoxon tests on the target "
-                           "subjects (accuracy of a subject averaged over its seeds), one "
+        "tab_xsubj_tests": "Cross-subject study, paired Wilcoxon tests over the folds "
+                           "(mean difference of their target subjects, each averaged over "
+                           "its seeds), one "
                            "test per arm and adaptation of each comparison (module "
                            "docstring of rfl/analysis/xsubj.py): median of the mean "
                            "differences (pp), and tests significant after Holm within each "
@@ -486,7 +481,7 @@ def captions(out: Path) -> Dict[str, str]:
                         "head (FedPer has no shared head; TS+LR: the source model, "
                         "refitted with the target's trials, or a model of the target "
                         "alone). For $N > 0$: the new head under every statistics, the "
-                        "other heads under those of the labeled trials. Best mean of each "
+                        "other heads under the target's own statistics. Best mean of each "
                         "column in bold.")
     return caps
 

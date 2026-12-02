@@ -213,6 +213,10 @@ def test_client_level_refuses_targets_with_batch_norm_and_needs_noise():
     with pytest.raises(ValueError, match="not private"):
         FLConfig(dp_enabled=True, dp_level="client", split_mode="subject", spdnet_use_batch_norm=True,
                  subjects=[1, 2, 3], target_subjects=[3], dataset="BNCI2014_001")
+    # A re-centring batch norm: a new subject needs only its own statistics.
+    FLConfig(dp_enabled=True, dp_level="client", split_mode="subject", spdnet_use_batch_norm=True,
+             spdnet_bn_recentre=True, subjects=[1, 2, 3], target_subjects=[3],
+             dataset="BNCI2014_001")
     cfg = FLConfig(dp_enabled=True, dp_level="client", split_mode="subject", device="cpu")
     with pytest.raises(ValueError, match="without noise"):
         FLServer(create_spdnet(n_classes=2, n_channels=4, hidden_dim=2), cfg,

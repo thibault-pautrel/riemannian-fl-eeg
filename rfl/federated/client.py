@@ -160,7 +160,13 @@ class FLClient:
             train_ds, val_ds, test_ds = (
                 ConcatDataset([d[split] for d in self._subject_data.values()])
                 for split in ("train", "val", "test"))
+            self.test_subjects = np.concatenate(
+                [np.full(len(d["test"]), sub) for sub, d in self._subject_data.items()])
         else:
+            # The subject of each test trial, in the order of batches('test'), for the
+            # per-subject accuracies of a client of several subjects.
+            self.test_subjects = (np.asarray(subject_of[2]) if subject_of is not None
+                                  else None)
             train_ds = build_dataset(X_train, y_train, kind, **ds_kwargs)
             val_ds = build_dataset(X_val, y_val, kind, **ds_kwargs)
             test_ds = build_dataset(X_test, y_test, kind, **ds_kwargs)

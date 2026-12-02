@@ -84,6 +84,7 @@ within 3000 rounds, and the model of the lowest validation loss is reported.
 | `mi_datasize` (`_eegnet`, `_tslr`) | From how many trials per class does federation beat local training? |
 | `mi_study` | All of them, for one dataset |
 | `mi_agg` (`_calib`) | How do the Stiefel aggregation rules interact with the client partition, the participation and the number of local epochs (two-block SPDNet, FedPer + FedBN)? |
+| `mi_spdnet_bn_pooled`, `mi_eegnet_bn_pooled` | Centralised reference of the batch-norm study: all subjects pooled, statistics per subject |
 | `mi_xsubj` (`_calib`, `_eegnet`, `_tslr`) | Does a model trained on other subjects, centrally or federated, generalise to a new subject, with N calibration trials (nested cross-validation over subjects; clients of 1 or 5 subjects, input batch norm, statistics per client or per subject)? |
 
 ```bash
@@ -93,6 +94,7 @@ python -m rfl.experiments.pipeline status mi_study
 python -m rfl.analysis.report results/mi_BNCI2014_001_bn/final \
     --by clients scope arch --metric client_mean_acc
 python -m rfl.analysis.stats results/mi_BNCI2014_001_bn/final --factor arch --by kind clients scope
+    # paired tests over subjects (--unit subject, the default) or seeds (--unit seed)
 python -m rfl.analysis.datasize results/mi_BNCI2014_001_datasize*/final --out datasize --pairs
 python -m rfl.analysis.paper BNCI2014_001 --out paper/BNCI2014_001   # LaTeX tables and figures
 python -m rfl.analysis.aggregation results/mi_BNCI2014_001_agg/final --out agg   # mi_agg

@@ -29,7 +29,8 @@ LATER_DEFAULTS = {**TARGET_DEFAULTS, "spdnet_reeig_percentile_2": None,
                   "dp_level": "record", "dp_secure_aggregation": False,
                   "dp_adaptive_clip": False, "dp_clip_quantile": 0.5, "dp_clip_lr": 0.1,
                   "dp_clip_budget": 0.2, "dp_sigma_bit": 0.0, "split_mode": "global",
-                  "test_split_seed": None}
+                  "test_split_seed": None, "eegnet_euclidean_alignment": False,
+                  "spdnet_bn_recentre": False}
 
 
 @dataclass
@@ -87,6 +88,9 @@ class ExperimentConfig:
     # share no statistic between trials or splits, so they leak nothing from validation
     # or test and suit record-level DP.
     normalization_type: str = 'per_trial'
+    # EEGNet: Euclidean alignment of each subject's raw trials (data_utils), before the
+    # per-trial normalisation.
+    eegnet_euclidean_alignment: bool = False
 
     # Covariance estimation (SPDNet, from raw EEG). Per trial, hence DP-compatible.
     cov_estimator: str = 'scm'          # 'scm' | 'lwf' (fixed shrinkage, see rfl/data/datasets.py)
@@ -160,6 +164,9 @@ class ExperimentConfig:
     # One more SPD batch norm on the input, before the first BiMap (needs
     # spdnet_use_batch_norm): [BN -> BiMap -> ReEig -> BN] -> ... (rfl/models/spdnet.py).
     spdnet_input_batch_norm: bool = False
+    # Every block batch norm a pure re-centring (bias fixed at I): a new subject needs
+    # only its own statistics (rfl/models/spdnet.py).
+    spdnet_bn_recentre: bool = False
     # After training, set the running statistics of every batch norm (SPD batch norm, and
     # EEGNet BatchNorm) to the exact statistics of the layer's inputs on the training
     # data (rfl/models/bn_recalibration.py), instead of the momentum average.
@@ -348,6 +355,9 @@ class ExperimentConfig:
             raise ValueError("spdnet_bn_recalibrate needs a batch norm: SPDNet with "
                              "spdnet_use_batch_norm, or EEGNet with eegnet_norm_type "
                              "'batch'")
+        if self.eegnet_euclidean_alignment and self.model_type.lower() != 'eegnet':
+            raise ValueError("eegnet_euclidean_alignment aligns raw trials: EEGNet only "
+                             "(SPDNet re-centres with --input-batch-norm)")
         from rfl.data.data_utils import SPLIT_MODES
         if self.split_mode not in SPLIT_MODES:
             raise ValueError(f"split_mode must be one of {SPLIT_MODES}, got "
@@ -357,7 +367,10 @@ class ExperimentConfig:
             raise ValueError("spdnet_input_batch_norm needs SPDNet with "
                              "spdnet_use_batch_norm: the input layer takes the options "
                              "of the block layers")
-        if self.spdnet_input_batch_norm and (
+        if self.spdnet_bn_recentre and not (
+                self.model_type.lower() == 'spdnet' and self.spdnet_use_batch_norm):
+            raise ValueError("spdnet_bn_recentre needs SPDNet with spdnet_use_batch_norm")
+        if (self.spdnet_input_batch_norm or self.spdnet_bn_recentre) and (
                 self.spdnet_bn_type != 'mean_only'
                 or self.spdnet_bn_mean_type.startswith('adaptive')):
             raise ValueError("spdnet_input_batch_norm is a pure re-centring: it needs "
@@ -436,6 +449,8 @@ class ExperimentConfig:
             }
             if self.spdnet_input_batch_norm:          # absent otherwise: same params
                 params['input_batch_norm'] = True
+            if self.spdnet_bn_recentre:
+                params['bn_recentre'] = True
             if self.spdnet_use_batch_norm:
                 params.update(bn_type=self.spdnet_bn_type,
                               bn_mean_type=self.spdnet_bn_mean_type,

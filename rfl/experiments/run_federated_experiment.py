@@ -414,7 +414,7 @@ def run_federated_experiment(
         },
         # The per-client curves stay in memory: with 100 clients, megabytes per run.
         "round_history": {k: v for k, v in server.round_history.items()
-                          if not k.startswith("per_client_")},
+                          if not k.startswith(("per_client_", "per_subject_"))},
     }
 
     with open(os.path.join(save_dir, "fl_results.json"), "w") as f:
@@ -494,6 +494,8 @@ def _metrics_of(ev: Dict[str, Any]) -> Dict[str, Any]:
                per_client_test_acc=[float(a) for a in te],
                per_client_test_f1=[float(f) for f in tf],
                per_client_val_acc=[float(a) for a in va])
+    if ev.get("subject_test_accs"):
+        out["per_subject_test_acc"] = dict(ev["subject_test_accs"])
     return out
 
 
@@ -728,6 +730,10 @@ def _build_arg_parser():
                    help="EEGNet normalisation: 'none' (no normalisation layer) or "
                         "'batch' (original architecture, kept local to each client as "
                         "in FedBN, refused with --dp-enabled). Ignored for spdnet.")
+    g.add_argument("--euclidean-alignment", action="store_true",
+                   help="EEGNet: Euclidean alignment of each subject's raw trials (He & "
+                        "Wu, 2019) on its training trials, or all its trials for a new "
+                        "subject.")
     g.add_argument("--eegnet-input-norm", default="per_trial",
                    choices=["per_trial", "per_trial_global"],
                    help="EEGNet input standardisation, per trial: each channel on its own "
@@ -867,6 +873,7 @@ def config_from_args(args) -> FLConfig:
         spdnet_trace_normalize=args.trace_normalize,
         eegnet_norm_type=args.eegnet_norm_type,
         normalization_type=args.eegnet_input_norm,
+        eegnet_euclidean_alignment=args.euclidean_alignment,
         # training
         batch_size=args.batch_size, learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,

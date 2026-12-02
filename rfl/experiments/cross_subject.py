@@ -10,31 +10,31 @@ depends on its targets. One exception: the BiMap dimension comes from the batch-
 study (registry value, or for Liu2024 its within-subject calibration on every subject).
 
 Split. The trials of every subject are split as in the within-subject protocol (the
-global stratified split of the run seed, rfl/data/data_utils.py:split_indices), then
-the targets are set apart (`split_targets`). The sources keep their training,
-validation and test trials. A target keeps two disjoint parts:
+split of the run, rfl/data/data_utils.py:trial_split), then the targets are set apart
+(`split_targets`). The sources keep their training, validation and test trials. From
+the training and validation trials of a target, N labeled trials per class are drawn as
+in the data-quantity study (rfl/data/reduction.py:reduce_pool, generator of the
+subject's position and the run seed): nested in N, and the same trials as the datasize
+runs of the same seed. A target then has:
 
-    pool    its training and validation trials: the calibration recording
-    test    its test trials, the same for every arm and every N
+    pool    all its trials, without their labels: the statistics of its recording
+    test    all its trials outside the labeled ones of the largest N, the same for
+            every arm and every N
 
-From the pool, N labeled trials per class are drawn as in the data-quantity study
-(rfl/data/reduction.py:reduce_pool, generator of the subject's position and the run
-seed): nested in N, and the same trials as the datasize runs of the same seed. The
-targets never enter training, validation, early stopping or model selection.
+The targets never enter training, validation, early stopping or model selection.
 
 Validation (`subject_validation`, --val-subjects). In each fold, the targets of the
 next fold, or of the next two with one subject per fold (`validation_subjects`), are
 held out of the sources: they never train either.
 Every epoch or round, the model a new subject would receive (`new_subject_model`) is
-scored on all their trials as at deployment without labels: batch-norm statistics
-recomputed on the subject's trials, then the shared head, or, for a model without
-shared head (FedPer), a linear probe (a head fitted with C = PROBE_C on a stratified half
-of the subject's trials, scored on the other half). Loss, accuracy and F1 are averaged
-over these subjects and replace the validation metrics of the sources: they drive the
-schedule, early stopping, the reported epoch or round, and the selection of the
-hyperparameters. The sources keep their validation trials, unused for selection. The
-criterion thus differs between arms with and without shared head (zero-shot accuracy,
-probe accuracy): it selects within an arm, never between arms.
+scored on them as in the adaptation with labels: batch-norm statistics recomputed on
+the subject's trials, a new head fitted on PROBE_N = 5 labeled trials per class (drawn
+once per subject and seed, C = PROBE_C), scored on its other trials. The criterion is
+the same for every arm, with or without a shared head, so that the arms compared are
+tuned for the same task. Loss, accuracy and F1 are averaged over these subjects and
+replace the validation metrics of the sources: they drive the schedule, early stopping,
+the reported epoch or round, and the selection of the hyperparameters. The sources keep
+their validation trials, unused for selection.
 
 Adaptation (`evaluate_targets`), after training, in the job that trained the model.
 The model given to a new subject (`new_subject_model`) is the reported model. Its
@@ -44,7 +44,9 @@ means and SPD biases combined in the geometry of the layer, the parameters of to
 batch norms averaged. For each target, N and statistics:
 
     stats   'none'     those layers as they are
-            'pool'     running statistics recomputed on the unlabeled pool
+            'pool'     running statistics recomputed on the pool (all the target's
+                       trials, unlabeled: a transductive re-centring, as Euclidean
+                       alignment or Riemannian re-centring of the target session)
             'client'   recomputed on the pools of every subject of the target's new
                        client (--target-group-size k > 1: the targets form new
                        clients of about k consecutive subjects, `target_groups`)
@@ -96,7 +98,7 @@ NS: Dict[str, List[int]] = {"BNCI2014_001": [0, 5, 10, 20], "Weibo2014": [0, 5, 
                             "PhysionetMI": [0, 3, 5, 10], "Cho2017": [0, 5, 10, 20],
                             "Liu2024": [0, 3, 5, 10]}
 C_GRID = (0.01, 0.1, 1.0, 10.0, 100.0)          # the grid of run_tslr.py
-PROBE_C = 1.0                                   # linear probe of subject_validation
+PROBE_N, PROBE_C = 5, 1.0                       # the probe of subject_validation
 CV_FOLDS = 5
 
 
@@ -267,6 +269,7 @@ class Held:
     X: np.ndarray
     y: np.ndarray
     ds: Any = None
+    probe: Any = None
 
 
 def split_held(X_all: np.ndarray, y_all: np.ndarray, subject_of: np.ndarray,
@@ -280,24 +283,25 @@ def split_held(X_all: np.ndarray, y_all: np.ndarray, subject_of: np.ndarray,
 def split_targets(X_all: np.ndarray, y_all: np.ndarray, subject_of: np.ndarray,
                   train_idx, val_idx, test_idx, all_subjects: Sequence[int],
                   config) -> List[Target]:
-    """The Target of each subject of config.target_subjects (module docstring)."""
+    """The Target of each subject of config.target_subjects (module docstring, Split)."""
     from rfl.data.reduction import reduce_pool, subject_rng
     subject_of = np.asarray(subject_of)
-    train_set, val_set, test_set = set(train_idx), set(val_idx), set(test_idx)
+    train_set, val_set = set(train_idx), set(val_idx)
     out = []
     for sub in config.target_subjects:
-        owned = np.flatnonzero(subject_of == sub)
-        tr = [int(i) for i in owned if i in train_set]
-        va = [int(i) for i in owned if i in val_set]
-        te = np.array(sorted(int(i) for i in owned if i in test_set), dtype=int)
-        pool = np.array(sorted(tr + va), dtype=int)
+        pool = np.flatnonzero(subject_of == sub)          # all its trials, sorted
+        tr = [int(i) for i in pool if i in train_set]
+        va = [int(i) for i in pool if i in val_set]
         labeled = {}
         for n in sorted(int(n) for n in config.target_ns if int(n) > 0):
             ktr, kva, _ = reduce_pool(tr, va, y_all, n, float(config.calibration_val_fraction),
                                       config.calibration_order,
                                       subject_rng(config.seed, list(all_subjects).index(sub)))
             labeled[n] = np.searchsorted(pool, np.sort(np.array(ktr + kva, dtype=int)))
-        out.append(Target(int(sub), X_all[pool], y_all[pool], X_all[te], y_all[te], labeled))
+        test = (np.setdiff1d(np.arange(len(pool)), labeled[max(labeled)]) if labeled
+                else np.arange(len(pool)))
+        out.append(Target(int(sub), X_all[pool], y_all[pool], X_all[pool[test]],
+                          y_all[pool[test]], labeled))
     return out
 
 
@@ -368,28 +372,32 @@ def fit_head(F: np.ndarray, y: np.ndarray, n_classes: int, W0: np.ndarray,
              b0: np.ndarray, C: float) -> Tuple[np.ndarray, np.ndarray]:
     """argmin_{W, b} mean CE(F W^T + b, y) + lambda ||W - W0||^2, lambda = 1 / (2 C n).
 
-    L-BFGS from (W0, b0) in float64. The problem is convex in (W, b).
+    L-BFGS-B (scipy) from (W0, b0) in float64, with the exact gradient. The problem is
+    convex in (W, b): the solution does not depend on the solver beyond its tolerance.
     """
-    import torch
-    import torch.nn.functional as tf
-    X = torch.as_tensor(F, dtype=torch.float64)
-    Y = torch.as_tensor(np.asarray(y), dtype=torch.long)
-    W0t = torch.as_tensor(W0, dtype=torch.float64).reshape(n_classes, X.shape[1])
-    W = W0t.clone().requires_grad_(True)
-    b = torch.as_tensor(b0, dtype=torch.float64).reshape(n_classes).clone().requires_grad_(True)
+    from scipy.optimize import minimize
+    X = np.asarray(F, dtype=np.float64)
+    Y = np.asarray(y, dtype=int)
+    d = X.shape[1]
+    W0 = np.asarray(W0, dtype=np.float64).reshape(n_classes, d)
+    onehot = np.eye(n_classes)[Y]
     lam = 1.0 / (2.0 * float(C) * len(Y))
-    opt = torch.optim.LBFGS([W, b], lr=1.0, max_iter=500, history_size=20,
-                            tolerance_grad=1e-10, tolerance_change=1e-12,
-                            line_search_fn="strong_wolfe")
 
-    def closure():
-        opt.zero_grad()
-        loss = tf.cross_entropy(X @ W.T + b, Y) + lam * ((W - W0t) ** 2).sum()
-        loss.backward()
-        return loss
-    with torch.enable_grad():
-        opt.step(closure)
-    return W.detach().numpy(), b.detach().numpy()
+    def objective(theta):
+        W, b = theta[:-n_classes].reshape(n_classes, d), theta[-n_classes:]
+        z = X @ W.T + b
+        z = z - z.max(axis=1, keepdims=True)
+        p = np.exp(z)
+        p /= p.sum(axis=1, keepdims=True)
+        f = -np.mean(np.log(p[np.arange(len(Y)), Y])) + lam * np.sum((W - W0) ** 2)
+        G = (p - onehot) / len(Y)
+        gW = G.T @ X + 2.0 * lam * (W - W0)
+        return f, np.concatenate([gW.ravel(), G.sum(axis=0)])
+
+    theta0 = np.concatenate([W0.ravel(), np.asarray(b0, dtype=np.float64).ravel()])
+    res = minimize(objective, theta0, jac=True, method="L-BFGS-B",
+                   options={"maxiter": 500, "gtol": 1e-10, "ftol": 1e-14})
+    return res.x[:-n_classes].reshape(n_classes, d), res.x[-n_classes:]
 
 
 def _logits(F: np.ndarray, W: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -528,6 +536,10 @@ def evaluate_targets(model, targets: Sequence[Target], config, device, n_classes
         # every N.
         modes = (("none", "pool") + (("client",) if by_client else ())) if has_bn \
             else ("none",)
+        if has_bn and _client_dp(config):
+            # The statistics of the sources combine the clients' local running means,
+            # which are not private: only the target's own statistics.
+            modes = tuple(m for m in modes if m != "none")
         for stats in modes:
             if stats == "none":
                 m = model
@@ -561,34 +573,44 @@ def evaluate_targets(model, targets: Sequence[Target], config, device, n_classes
     return out
 
 
-def subject_validation(model, held: Sequence[Held], config, device,
-                       shared_head: bool) -> Dict[str, float]:
-    """Validation loss, accuracy and F1 of `model` on the held-out subjects, as a new
-    subject receives it (module docstring, Validation): means over the subjects."""
-    from sklearn.metrics import f1_score
-    from sklearn.model_selection import StratifiedKFold
+def _client_dp(config) -> bool:
+    return bool(getattr(config, "dp_enabled", False)) and \
+        getattr(config, "dp_level", "record") == "client"
+
+
+def probe_split(y: np.ndarray, n: int, seed: int) -> Tuple[np.ndarray, np.ndarray]:
+    """(labeled, scored) positions: n trials per class drawn with `seed` (at most all
+    but one of a class), the rest scored."""
+    rng = np.random.default_rng(seed)
+    lab = np.concatenate([rng.choice(np.flatnonzero(y == c),
+                                     min(n, max(1, int((y == c).sum()) - 1)), replace=False)
+                          for c in np.unique(y)])
+    return np.sort(lab), np.setdiff1d(np.arange(len(y)), lab)
+
+
+def subject_validation(model, held: Sequence[Held], config, device) -> Dict[str, float]:
+    """Validation loss, accuracy and F1 of `model` on the held-out subjects (module
+    docstring, Validation): each subject's own statistics, a new head fitted on PROBE_N
+    labeled trials per class (C = PROBE_C), scored on its other trials. The same
+    criterion for every arm, with or without a shared head. Means over the subjects."""
+    from rfl.utils.metrics import macro_f1
     has_bn = bool(config.has_batch_norm())
-    W = model.classifier.weight.detach().double().cpu().numpy()
-    b = model.classifier.bias.detach().double().cpu().numpy()
+    n_classes = int(model.classifier.weight.shape[0])
     loss, acc, f1 = [], [], []
     for h in held:
-        if h.ds is None:                 # the covariances, computed once
+        if h.ds is None:                 # the covariances and the draw, computed once
             h.ds = _dataset(config, h.X, h.y)
-        ds = h.ds
-        m = recalibrated(model, ds, device) if has_bn else copy.deepcopy(model)
-        F, y = features(m, ds, device), np.asarray(h.y)
-        if not shared_head:              # linear probe: fit on one half, score the other
-            fit, score = next(StratifiedKFold(2, shuffle=True,
-                                              random_state=_cv_seed(config, h.subject))
-                              .split(F, y))
-            Wp, bp = fit_head(F[fit], y[fit], len(b), np.zeros_like(W), np.zeros_like(b),
-                              PROBE_C)
-            logits, y = _logits(F[score], Wp, bp), y[score]
-        else:
-            logits = _logits(F, W, b)
+            h.probe = probe_split(np.asarray(h.y), PROBE_N, _cv_seed(config, h.subject))
+        m = recalibrated(model, h.ds, device) if has_bn else model
+        F, y = features(m, h.ds, device), np.asarray(h.y)
+        lab, scored = h.probe
+        d = F.shape[1]
+        W, b = fit_head(F[lab], y[lab], n_classes, np.zeros((n_classes, d)),
+                        np.zeros(n_classes), PROBE_C)
+        logits, y = _logits(F[scored], W, b), y[scored]
         loss.append(_loss(logits, y))
         acc.append(float((logits.argmax(1) == y).mean()))
-        f1.append(float(f1_score(y, logits.argmax(1), average="macro", zero_division=0)))
+        f1.append(float(macro_f1(y.tolist(), logits.argmax(1).tolist())))
     return {"loss": float(np.mean(loss)), "acc": float(np.mean(acc)),
             "f1": float(np.mean(f1))}
 
@@ -698,52 +720,20 @@ def validation_subjects(dataset: str, fold: int) -> List[int]:
 
 
 def fold_args(dataset: str, fold: int, floors: bool) -> Tuple[str, ...]:
-    """The arguments of every run of a fold: its targets, its validation subjects and
-    its own ReEig floors."""
-    out = ("--target-subjects", *map(str, folds(dataset)[fold]),
+    """The arguments of every run of a fold: the split per subject (the split of a
+    client-level DP run, data_utils.split_by_subject), its targets, its validation
+    subjects and its own ReEig floors."""
+    out = ("--split-mode", "subject", "--target-subjects", *map(str, folds(dataset)[fold]),
            "--val-subjects", *map(str, validation_subjects(dataset, fold)))
     return out + (("--floors-file", floors_path(dataset, fold)) if floors else ())
 
 
-def local_args(args: Sequence[str]) -> Tuple[str, ...]:
-    """`args` without --val-subjects and its values: the local arms train on the
-    targets alone and select on their own N trials."""
-    out, skip = [], False
-    for a in args:
-        if a == "--val-subjects":
-            skip = True
-        elif skip and not a.startswith("--"):
-            continue
-        else:
-            skip = False
-            out.append(a)
-    return tuple(out)
-
-
 def with_target_ns(jobs: Sequence[Any], ns: Sequence[int]) -> List[Any]:
-    """The final runs of the source arms adapt their model to the targets: --target-ns.
-    The sweeps leave it out, since they are read for their source validation only."""
+    """The final runs adapt their model to the targets: --target-ns. The sweeps leave it
+    out, since they are read for their validation only."""
     from rfl.experiments.grid import Job
-    return [j if "--target-role" in j.args else
-            Job(arm=j.arm, entry=j.entry, seed=j.seed, hp=dict(j.hp),
+    return [Job(arm=j.arm, entry=j.entry, seed=j.seed, hp=dict(j.hp),
                 args=[*j.args, "--target-ns", *map(str, ns)]) for j in jobs]
-
-
-def extend_rules(base: Dict[str, Dict], n_classes: int) -> Callable[[str], Dict]:
-    """EXTEND of a cross-subject plan: `base`, with the batch size of a local arm
-    (..._U<N>_f<k>) bounded by the training set of a target reduced to N."""
-    import math
-    import re
-    from rfl.experiments.datasize import n_train
-
-    def rules(arm: str) -> Dict[str, Dict]:
-        m = re.search(r"_U(\d+)_f\d+$", arm)
-        if not m or "batch_size" not in base:
-            return base
-        cap = 2 ** math.ceil(math.log2(max(2, n_train(int(m.group(1)), n_classes))))
-        return {**base, "batch_size": {**base["batch_size"], "min": 2,
-                                       "max": min(cap, base["batch_size"].get("max", cap))}}
-    return rules
 
 
 # --------------------------------------------------------------------------- #

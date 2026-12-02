@@ -43,7 +43,7 @@ DP = ("dp_target_eps", "dp_target_delta", "dp_clip_C", "dp_accounting",
       "dp_compare_prirfed", "dp_accountant_h", "dp_level", "secure_aggregation",
       "dp_adaptive_clip", "dp_clip_quantile", "dp_clip_lr", "dp_clip_budget")
 BN = ("bn_type", "bn_mean_type", "bn_norm_and_bias_mode", "bn_position",
-      "input_batch_norm")
+      "input_batch_norm", "bn_recentre")
 SPD = ("use_batch_norm", "hidden_dim", "epsilon", "hidden_dims", "epsilons",
        "trace_normalize", "stiefel", "reeig_percentile", "reeig_percentile_2")
 COV = ("cov_estimator", "cov_shrinkage", "cov_regularization")
@@ -96,6 +96,8 @@ RULES: List[Rule] = [
     (("bn_per_subject",), _bn_layer, "needs a batch norm (--use-batch-norm)"),
     (("test_split_seed",), lambda a: getattr(a, "split_mode", "global") == "subject",
      "only acts with --split-mode subject"),
+    (("euclidean_alignment",), lambda a: a.model == "eegnet",
+     "only acts with --model eegnet (SPDNet: --input-batch-norm)"),
     (("target_group_size",),
      lambda a: bool(a.target_subjects) and bool(getattr(a, "target_ns", None))
      and _bn_layer(a),
@@ -263,6 +265,7 @@ FIELD_FLAGS = {
     "fl_weight_by_samples": "--weight-by-samples",
     "target_group_size": "--target-group-size", "val_subjects": "--val-subjects",
     "split_mode": "--split-mode", "test_split_seed": "--test-split-seed",
+    "eegnet_euclidean_alignment": "--euclidean-alignment",
     "fl_local_epochs": "--local-epochs", "freeze_trunk": "--freeze-trunk",
     "report_rule": "--report", "early_stop_patience": "--early-stop-patience",
     "early_stopping_patience": "--early-stopping-patience",
@@ -281,7 +284,7 @@ FIELD_FLAGS = {
     "calibration_val_fraction": "--calibration-val-fraction",
     "calibration_order": "--calibration-order", "reduced_subjects": "--reduced-subjects",
     "spdnet_bn_recalibrate": "--bn-recalibrate",
-    "spdnet_input_batch_norm": "--input-batch-norm", "normalization_type": "--eegnet-input-norm", "spdnet_bn_momentum": "--bn-momentum",
+    "spdnet_input_batch_norm": "--input-batch-norm", "spdnet_bn_recentre": "--bn-recentre", "normalization_type": "--eegnet-input-norm", "spdnet_bn_momentum": "--bn-momentum",
 }
 
 

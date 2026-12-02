@@ -125,9 +125,11 @@ selected on validation, `dp_clip_frac`, `dp_update_norm`, `dp_lift_failed`,
 protected unit, so under client-level DP the plateau schedule, early stopping and
 `--report selected` are refused, unless validation subjects (`--val-subjects`, not
 clients) drive them. The clean configuration is `--report last`, no early stopping and
-the cosine schedule. Also refused: targets with a batch norm (the model of a new subject
-combines the clients' local batch norms) and IID clients (the unit is a subject's
-client). Each client's local training draws from a random stream of its own, so one
+the cosine schedule. Also refused: targets with a batch norm, unless `--bn-recentre`
+(otherwise the model of a new subject combines the clients' local batch norms, and the
+target's adaptation drops the statistics of the sources), IID clients (the unit is a
+subject's client), and the global split of real data (`--split-mode subject` is
+required). Each client's local training draws from a random stream of its own, so one
 client's data never changes another's randomness. The simulation is not a deployment:
 the noise comes from a generator seeded by the run seed, and `--secure-aggregation` is
 idealised (continuous noise, no dropout, no collusion). In the result tables,
@@ -154,28 +156,39 @@ Does a model trained on some subjects generalise to a subject that training neve
   PhysionetMI, Cho2017 and Liu2024
   (`python -m rfl.experiments.cross_subject folds --dataset <name>`).
 - Validation subjects. In fold k, the targets of fold k + 1 (of folds k + 1 and k + 2
-  with one subject per fold) are held out of the sources. Every epoch or round, the model a new subject would receive is scored on all
-  their trials without labels: batch-norm statistics recomputed on each subject, then
-  the shared head, or a linear probe on half of the subject's trials for a model
-  without shared head (FedPer). The mean over these subjects replaces the validation of
-  the sources: it drives the schedule, early stopping, the reported round and every
-  hyperparameter choice. TS+LR chooses its C on them too. The criterion differs between
-  arms with and without shared head (zero-shot, probe): it selects within an arm.
+  with one subject per fold) are held out of the sources. Every epoch or round, the
+  model a new subject would receive is scored on them as in the adaptation with labels:
+  batch-norm statistics recomputed on each subject's trials, a new head fitted on 5
+  labeled trials per class (drawn once per subject and seed), scored on the subject's
+  other trials. The criterion is the same for every arm, with or without shared head.
+  The mean over these subjects replaces the validation of the sources: it drives the
+  schedule, early stopping, the reported round and every hyperparameter choice. TS+LR
+  chooses its C on them too.
 - Nested tuning. Every fold is calibrated and tuned on its own validation subjects, and
-  its ReEig floors leave out its targets and validation subjects. No choice of a fold
-  depends on its targets, except the BiMap dimension, taken from the batch-norm study
-  (for Liu2024, its within-subject calibration on every subject).
-- Targets. The split is that of the within-subject runs, then the targets are set
-  apart. A target keeps its training and validation trials as a calibration pool, and
-  its test trials as a test set common to every arm and every N. Its N labeled trials
-  per class are those of the data-quantity study at the same seed (nested in N).
+  its ReEig floors leave out its targets and validation subjects. The BiMap dimension
+  comes from the batch-norm study, except for Liu2024, where each fold chooses it
+  among 8, 12, 16 and 20 on its validation subjects.
+- Split. Each subject is split on its own (`--split-mode subject`), so that replacing
+  one subject's data changes no other split. A target's pool is all its trials,
+  unlabeled. Its N labeled trials per class are drawn from its training and validation
+  trials, nested in N. Its test set is every trial outside the labeled trials at the
+  largest N: the same for every arm and every N. The statistics recomputed on the pool
+  thus see the test trials, without their labels (transductive adaptation).
+- Training. Adam (betas 0.9 and 0.999), its learning rate tuned per fold, with the
+  schedule of the other studies (plateau and early stopping), driven by the validation
+  subjects. EEGNet normalises each trial as a whole (`per_trial_global`), which
+  keeps the power differences between channels.
 
 | Option | Effect |
 |---|---|
 | `--target-subjects S ...` | the targets: no client, no training, no validation, no selection |
 | `--val-subjects V ...` | the validation subjects: no client, no training, they drive every selection |
 | `--target-ns 0 5 10 20` | after training, adapt the reported model to each target, for each N |
-| `--target-role local` | the targets are the only clients (local from scratch, with `--local-only --train-trials-per-class N`) |
+| `--target-role local` | the targets are the only clients (local from scratch, with `--local-only --train-trials-per-class N`), unused by the plans |
+| `--split-mode subject` | each subject split on its own (`--test-split-seed` fixes its test trials across seeds) |
+| `--input-batch-norm` | SPDNet: a batch norm with bias I before the first BiMap, local to each client |
+| `--bn-recentre` | SPDNet: every block batch norm a pure re-centring (bias fixed at I): a new subject needs only its own statistics |
+| `--euclidean-alignment` | EEGNet: Euclidean alignment of each subject's raw trials (He & Wu, 2019) |
 | `--target-group-size k` | the targets form new clients of about k consecutive subjects: the adaptation adds the statistics of the whole new client (`client`) |
 
 The adaptation crosses the batch-norm statistics of the target (`none`: those of the
@@ -187,14 +200,16 @@ cross-validation on the N trials. The results go to `target_metrics` in the resu
 file, one record per target, N, statistics and head. `run_tslr --mode xsubj` gives the
 TS+LR references.
 
-The plans: `mi_xsubj_calib` (ReEig floors per fold, calibration of the SPDNet with and
-without input batch norm), `mi_xsubj` (SPDNet arms: centralised, pooled with statistics
-per subject, federated with clients of 1 or 5 subjects, shared or FedPer head, FedBN or
-shared batch norm, statistics per client or per subject, each target alone),
-`mi_xsubj_eegnet_calib` and `mi_xsubj_eegnet` (EEGNet, one subject per client), and
-`mi_xsubj_tslr`. Submitting `mi_xsubj` runs the three chains in one DAG. Clients of 5
-subjects from 30 subjects on. `RFL_XSUBJ_K`, `RFL_XSUBJ_INPUT` and `RFL_XSUBJ_HEADS`
-select a subset. `python -m rfl.analysis.xsubj <dataset>` (or `rfl.analysis.paper
+The plans: `mi_xsubj_calib` (ReEig floors per fold, calibration of the SPDNet per input), `mi_xsubj`
+(SPDNet arms: centralised, pooled with statistics per subject, federated with clients
+of 1 or 5 subjects, shared or FedPer head, FedBN or shared batch norm, statistics per
+client or per subject), `mi_xsubj_eegnet_calib` and `mi_xsubj_eegnet` (EEGNet, one
+subject per client, with and without Euclidean alignment), and `mi_xsubj_tslr`.
+Submitting `mi_xsubj` runs the three chains in one DAG. Clients of 5 subjects from 30
+subjects on. `RFL_XSUBJ_K` (1, 5), `RFL_XSUBJ_INPUT` (`bn`, `inbn`, `rc`; default
+`bn,inbn`) and `RFL_XSUBJ_HEADS` (`shared`, `fedper`) select a subset. `rc` is input batch
+norm plus `--bn-recentre`: the architecture for a private cross-subject study and its
+non-private reference. These runs are short: `--cpus 1` suits them. `python -m rfl.analysis.xsubj <dataset>` (or `rfl.analysis.paper
 <dataset> --xsubj`) writes the tables, the figure and the paired tests.
 
 ## Data

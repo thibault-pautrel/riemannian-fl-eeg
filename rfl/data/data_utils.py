@@ -449,6 +449,27 @@ def split_indices(y: np.ndarray, val_size: float, test_size: float,
 SPLIT_MODES = ("global", "subject")
 
 
+def euclidean_alignment(X: np.ndarray, subject_of, reference: np.ndarray) -> np.ndarray:
+    """Euclidean alignment (He & Wu, IEEE TBME 2019) of raw trials, per subject: every
+    trial X_i of subject s becomes R_s^{-1/2} X_i, with R_s the mean of X_j X_j^T / T
+    over the reference trials of s (`reference`, a boolean mask: the training trials of
+    a source, all the unlabeled trials of a new subject). The mean spatial covariance of
+    each subject's reference trials becomes the identity. No label is used."""
+    X = np.asarray(X)
+    out = np.empty_like(X)
+    subject_of, reference = np.asarray(subject_of), np.asarray(reference, dtype=bool)
+    for s in np.unique(subject_of):
+        own = subject_of == s
+        ref = X[own & reference].astype(np.float64)
+        if len(ref) == 0:
+            raise ValueError(f"subject {s}: no reference trial for the Euclidean alignment")
+        R = np.einsum("nct,ndt->cd", ref, ref) / (len(ref) * ref.shape[-1])
+        w, V = np.linalg.eigh((R + R.T) / 2)
+        W = (V / np.sqrt(np.maximum(w, w.max() * 1e-10))) @ V.T
+        out[own] = np.einsum("cd,ndt->nct", W, X[own].astype(np.float64)).astype(X.dtype)
+    return out
+
+
 def split_by_subject(y: np.ndarray, subject_of, val_size: float, test_size: float,
                      seed: int, test_seed: Optional[int] = None
                      ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:

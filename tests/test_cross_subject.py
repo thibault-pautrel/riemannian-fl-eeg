@@ -97,8 +97,7 @@ def test_target_split_is_disjoint_nested_and_that_of_the_datasize_study():
     (t,) = L.split_targets(X, y, subj, tr, va, te, [1, 2, 3, 4], _cfg())
     pool, test = t.X_pool[:, 0, 0].astype(int), t.X_test[:, 0, 0].astype(int)
     assert set(subj[pool]) == set(subj[test]) == {2}
-    assert not set(pool) & set(test)
-    assert set(test) == {i for i in te if subj[i] == 2}           # the within-subject test
+    assert set(pool) == set(np.flatnonzero(subj == 2))            # all its trials
     prev = set()
     for n in (2, 5, 10):
         kept = set(pool[t.labeled[n]])
@@ -108,6 +107,7 @@ def test_target_split_is_disjoint_nested_and_that_of_the_datasize_study():
         own = [i for i in tr if subj[i] == 2], [i for i in va if subj[i] == 2]
         a, b, _ = reduce_pool(*own, y, n, 0.2, "random", subject_rng(3, 1))
         assert kept == set(a + b)                                  # the datasize trials
+    assert set(test) == set(pool) - prev                           # the rest, at max N
 
 
 def test_validation_of_the_target_fields():
@@ -217,8 +217,9 @@ def test_federated_run_sets_the_targets_apart_and_adapts(fake_moabb, tmp_path, m
     assert got == want
     assert all(0 <= x["acc"] <= 1 and x["n_test"] == tm["test_sizes"]["4"]
                for x in tm["records"])
-    # Every trial of the target is in its pool or its test, none in the clients.
-    assert tm["pool_sizes"]["4"] + tm["test_sizes"]["4"] == 4 * PER_CLASS
+    # The pool holds every trial of the target, the test all but the labeled at max N.
+    assert tm["pool_sizes"]["4"] == 4 * PER_CLASS
+    assert tm["test_sizes"]["4"] == 4 * PER_CLASS - 4 * 5
     assert sum(info["client_train_samples"]) + sum(info["client_val_samples"]) < \
         3 * 4 * PER_CLASS
 
@@ -251,6 +252,11 @@ def test_target_statistics_come_from_the_target_only(monkeypatch):
     assert seen == [60, 20]                       # the pool, then the 5 x 4 labeled trials
     assert torch.equal(model.state_dict()["batch_norm.running_mean"], before)  # a copy
     assert {r["stats"] for r in out["records"]} == {"none", "pool", "labeled"}
+    # Under client-level DP, the statistics of the sources (local, not private) go.
+    cfg.dp_enabled, cfg.dp_level = True, "client"
+    out = L.evaluate_targets(model, [t], cfg, torch.device("cpu"), 4, shared_head=True,
+                             verbose=False)
+    assert {r["stats"] for r in out["records"]} == {"pool", "labeled"}
 
 
 def test_local_role_trains_the_targets_alone(fake_moabb, tmp_path):
@@ -591,9 +597,8 @@ def test_validation_subjects_are_the_next_fold_and_leave_the_floors():
         assert L.validation_subjects("Cho2017", k) == f[(k + 1) % len(f)]
     assert L.validation_subjects("BNCI2014_001", 0) == [2, 3]     # two single folds
     args = L.fold_args("BNCI2014_001", 8, floors=False)
-    assert args == ("--target-subjects", "9", "--val-subjects", "1", "2")
-    assert L.local_args(args + ("--bn-momentum", "0.1")) == (
-        "--target-subjects", "9", "--bn-momentum", "0.1")
+    assert args == ("--split-mode", "subject", "--target-subjects", "9",
+                    "--val-subjects", "1", "2")
     cfg = SimpleNamespace(target_subjects=[4], target_role="adapt", val_subjects=[3])
     assert L.members([1, 2, 3, 4], cfg) == [1, 2]
 
@@ -612,7 +617,7 @@ def test_validation_subject_fields_are_checked():
     assert "val_subjects" not in ExperimentConfig().to_dict()      # hash unchanged
 
 
-def test_subject_validation_recalibrates_on_each_subject_and_probes_without_head(
+def test_subject_validation_recalibrates_each_subject_and_probes_with_five_trials(
         monkeypatch):
     from rfl.models.spdnet import create_spdnet
     from rfl.utils.config import ExperimentConfig
@@ -628,11 +633,12 @@ def test_subject_validation_recalibrates_on_each_subject_and_probes_without_head
                         lambda m, ds, dev: seen.append(len(ds)) or real(m, ds, dev))
     model = create_spdnet(n_classes=4, n_channels=N_CH, hidden_dim=4, use_batch_norm=True)
     before = {k: v.clone() for k, v in model.state_dict().items()}
-    v = L.subject_validation(model, held, cfg, torch.device("cpu"), shared_head=True)
-    assert seen == [80, 80] and 0 <= v["acc"] <= 1 and v["loss"] > 0
+    v = L.subject_validation(model, held, cfg, torch.device("cpu"))
+    assert seen == [80, 80] and v["acc"] > 0.4 and v["loss"] > 0  # chance: 0.25
     assert all(torch.equal(before[k], t) for k, t in model.state_dict().items())
-    p = L.subject_validation(model, held, cfg, torch.device("cpu"), shared_head=False)
-    assert p["acc"] > 0.5                    # a probe on these features beats chance
+    lab, scored = held[0].probe                        # 5 per class, the rest scored
+    assert len(lab) == 5 * 4 and len(scored) == 80 - 20
+    assert L.subject_validation(model, held, cfg, torch.device("cpu")) == v
 
 
 @pytest.mark.parametrize("extra", [[], ["--local-fc"]])
@@ -715,9 +721,9 @@ def _fold_floors(dataset, archs):
                                     "architectures": {a: table for a in archs}}))
 
 
-def _score(j):          # best: lr 0.1, batch 16, q 5, momentum 0.3 (fold 0: lr 0.3)
+def _score(j):          # best: lr 1e-3, batch 16, q 5, momentum 0.3 (fold 0: lr 3e-3)
     hp, fold0 = j.hp, j.arm.endswith("_f0")
-    return (0.5 + 0.1 * (j.lr == (0.3 if fold0 else 0.1)) + 0.05 * (j.batch_size == 16)
+    return (0.5 + 0.1 * (j.lr == (3e-3 if fold0 else 1e-3)) + 0.05 * (j.batch_size == 16)
             + 0.01 * (hp.get("--reeig-percentile") == 5)
             + 0.01 * (hp.get("--bn-momentum") == 0.3))
 
@@ -755,20 +761,17 @@ def test_cross_subject_plans_tune_every_fold_on_its_validation_subjects(root, xs
         *(f"fed_spdnet_projavg_{h}_bnshared_k1_f0" for h in ("shared", "fedper")),
         *(f"fed_spdnet_projavg_shared_{a}_kalls_f0" for a in ("bn", "inbn")),
         *(f"fed_spdnet_projavg_{h}_{a}_k{k}_f0" for h in ("shared", "fedper")
-          for a in ("bn", "inbn") for k in ("1", "5", "5s")),
-        *(f"fed_spdnet_local_bn_U{n}_f0" for n in (5, 10, 20))}
+          for a in ("bn", "inbn") for k in ("1", "5", "5s"))}
     assert {j.seed for j in s1} == {1, 2}
     for j in s1:
         ns, k = _parse(j), int(j.arm.rsplit("_f", 1)[1])
         assert ns.target_subjects == L.folds("Cho2017")[k]
         assert ns.floors_file == L.floors_path("Cho2017", k)
         assert ns.reeig_percentile == 5 and ns.bn_momentum == 0.3
-        assert ns.bn_recalibrate and not ns.target_ns
-        if "_local_" in j.arm:
-            assert not ns.val_subjects and ns.target_role == "local"
-        else:
-            assert ns.val_subjects == L.validation_subjects("Cho2017", k)
-            assert ns.target_group_size == 5
+        assert ns.bn_recalibrate and not ns.target_ns and ns.optimizer == "adam"
+        assert ns.split_mode == "subject"
+        assert ns.val_subjects == L.validation_subjects("Cho2017", k)
+        assert ns.target_group_size == 5
         if "_bnshared_" in j.arm:
             assert not ns.fedbn and ns.subjects_per_client == 1
     _finish("mi_xsubj", "sweep1")
@@ -776,8 +779,8 @@ def test_cross_subject_plans_tune_every_fold_on_its_validation_subjects(root, xs
     assert len(final) == len(arms0) * 10 * 10
     for j in final:
         k = int(j.arm.rsplit("_f", 1)[1])
-        assert j.lr == (0.3 if k == 0 else 0.1)            # tuned on its own fold
-        assert (_parse(j).target_ns == L.NS["Cho2017"]) != ("_local_" in j.arm)
+        assert j.lr == (3e-3 if k == 0 else 1e-3)          # tuned on its own fold
+        assert _parse(j).target_ns == L.NS["Cho2017"]
 
 
 def test_cross_subject_eegnet_tslr_and_small_datasets(root, xsubj):
@@ -787,24 +790,27 @@ def test_cross_subject_eegnet_tslr_and_small_datasets(root, xsubj):
     _finish("mi_xsubj_eegnet_calib", "sweep2")
     s1 = G.plan_jobs("mi_xsubj_eegnet", "sweep1")
     assert {j.arm for j in s1 if j.arm.endswith("_f3")} == {
-        "central_eegnet_bn_f3",
+        "central_eegnet_bn_f3", "central_eegnet_ea_f3",
         *(f"fed_eegnet_fedavg_{h}_{n}_k1_f3" for h in ("shared", "fedper")
-          for n in ("bn", "bnshared")),
-        *(f"fed_eegnet_local_bn_U{n}_f3" for n in (5, 10, 20))}
+          for n in ("bn", "ea", "bnshared"))}
     for j in s1:
         ns = _parse(j)
         assert ns.model == "eegnet" and "--target-group-size" not in j.args
+        assert ns.optimizer == "adam" and ns.eegnet_input_norm == "per_trial_global"
+        assert ns.euclidean_alignment == ("_ea_" in j.arm)
     jobs = G.plan_jobs("mi_xsubj_tslr", "final")
     assert len(jobs) == 9 * 10
     a = jobs[0].args
     assert a[a.index("--val-subjects") + 1] == "2" and a[a.index("--mode") + 1] == "xsubj"
     assert main.PIPELINE[1][0] == ("mi_xsubj_eegnet_calib", "sweep1")
     assert main.PIPELINE[2] == [("mi_xsubj_tslr", "final")]
-    calib, main, *_ = xsubj("PhysionetMI", RFL_XSUBJ_K="5", RFL_XSUBJ_INPUT="inbn",
+    calib, main, *_ = xsubj("PhysionetMI", RFL_XSUBJ_K="5", RFL_XSUBJ_INPUT="inbn,rc",
                             RFL_XSUBJ_HEADS="fedper")
-    assert main.KS == [5] and main.INPUTS == ["inbn"] and main.HEADS == ["fedper"]
-    calib, *_ = xsubj("Liu2024")
-    assert [type(s).__name__ for s in calib.arch_steps()] == ["Command", "tuple", "tuple"]
+    assert main.KS == [5] and main.INPUTS == ["inbn", "rc"] and main.HEADS == ["fedper"]
+    assert calib.reference("rc", 2, "16") == "fed_spdnet_projavg_shared_rc_kalls_f2"
+    calib, main, *_ = xsubj("Liu2024")
+    assert calib.ARCHS == ["16", "12", "20", "8"] and calib.suffix("12") == "_a12"
+    assert main.PIPELINE[0][0].name == "xsubj_floors"           # no within-subject step
     with pytest.raises(SystemExit, match="covers"):
         xsubj("Stieger2021")
 
@@ -832,27 +838,98 @@ def test_analysis_tables_figure_and_tests(fake_moabb, tmp_path, capsys):
                                 ("shared_bnshared", ["--no-fedbn"])):
                 fed([*COMMON, *bn, "--rounds", "2", *flag, *adapt, "--seed", seed,
                      "--save-dir", out("xsubj", f"fed_spdnet_projavg_{scope}_bn_k1")])
-            fed([*COMMON, *bn, "--rounds", "2", "--local-only", *tgt, "--target-role",
-                 "local", "--train-trials-per-class", "5", "--seed", seed,
-                 "--save-dir", out("xsubj", "fed_spdnet_local_bn_U5")])
             tslr(["--dataset", "BNCI2014_001", "--subjects", "1", "2", "3", "4",
                   "--mode", "xsubj", *adapt, "--seed", seed,
                   "--save-dir", out("xsubj_tslr", "tslr_xsubj")])
     rec, diverged = A.records(A.result_files(root, "BNCI2014_001"))
     assert set(rec.subject) == {3, 4} and set(rec.seed) == {101, 102}
-    assert set(rec.source) == {"central", "shared", "fedper", "local", "tslr"}
+    assert set(rec.source) == {"central", "shared", "fedper", "tslr"}
     assert set(rec.norm) == {"fedbn", "shared", "-"} and set(rec.fold) == {2, 3}
     s = A.summary(rec, diverged)
     assert (s.subjects == 2).all() and (s.seeds == 2).all()
     t = A.paired_tests(rec, min_pairs=1)
-    assert {"recalibration", "new head", "norm", "central", "scratch"} <= set(t.family)
+    assert {"recalibration", "new head", "norm", "central"} <= set(t.family)
+    assert set(t.n_folds) == {2}                      # the unit of the tests: the fold
     out = tmp_path / "paper"
     paper.main(["BNCI2014_001", "--results", str(root), "--out", str(out), "--xsubj"])
     for name in ("tab_xsubj_N0.tex", "tab_xsubj_N5.tex", "fig_xsubj.tex",
                  "tab_xsubj_tests.tex", "xsubj_long.csv", "results.tex", "clients.csv"):
         assert (out / name).exists(), name
     tab = (out / "tab_xsubj_N5.tex").read_text()
-    assert "Target alone" in tab and "TS+LR" in tab and "shared BN" in tab
+    assert "TS+LR" in tab and "shared BN" in tab
     assert "\\input{tab_xsubj_N0}" in (out / "results.tex").read_text()
     clients = pd.read_csv(out / "clients.csv")
     assert set(clients.study) == {"xsubj"} and len(clients) == len(rec)
+
+
+def test_liu_chooses_the_bimap_dimension_per_fold(root, xsubj):
+    from rfl.experiments.pipeline import advance
+    from test_agg_study import _fake
+    calib, *_ = xsubj("Liu2024")
+    _fold_floors("Liu2024", calib.ARCHS)
+
+    def score(j):            # fold 0 prefers 12, the other folds 20
+        a = j.args[j.args.index("--hidden-dims") + 1]
+        return _score(j) + 0.2 * (a == ("12" if j.arm.endswith("_f0") else "20"))
+    for stage in ("sweep1", "sweep2"):
+        while (todo := advance("mi_xsubj_calib", stage, verbose=False)):
+            for j in todo:
+                _fake(j, score(j))
+    arms = {j.arm for j in G.plan_jobs("mi_xsubj_calib", "sweep1")}
+    assert "central_spdnet_bn_a12_f0" in arms and "fed_spdnet_projavg_shared_inbn_kalls_a8_f9" in arms
+    for k, want in ((0, "12"), (3, "20")):
+        for tag in ("bn", "inbn"):
+            args = calib.calibrated(k, tag)
+            assert args[args.index("--hidden-dims") + 1] == want
+
+
+def test_euclidean_alignment_whitens_each_subject_and_runs_with_eegnet(fake_moabb, tmp_path):
+    from rfl.data.data_utils import euclidean_alignment
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((40, 4, 50)) * np.array([1.0, 2.0, 3.0, 0.5])[None, :, None]
+    subj = np.repeat([1, 2], 20)
+    ref = np.arange(40) % 2 == 0                         # half the trials as reference
+    A = euclidean_alignment(X, subj, ref)
+    for s in (1, 2):
+        R = np.einsum("nct,ndt->cd", A[(subj == s) & ref], A[(subj == s) & ref])
+        assert np.allclose(R / (10 * 50), np.eye(4), atol=1e-8)
+    r = _run_fed(tmp_path, "--model", "eegnet", "--euclidean-alignment",
+                 "--target-subjects", "4", "--val-subjects", "3", "--target-ns", "0", "5",
+                 "--split-mode", "subject")
+    assert r["config"]["eegnet_euclidean_alignment"] and r["target_metrics"]["records"]
+    with pytest.raises(ValueError, match="EEGNet only"):
+        from rfl.utils.config import ExperimentConfig
+        ExperimentConfig(model_type="spdnet", eegnet_euclidean_alignment=True)
+
+
+def test_pooled_reference_plans_pool_every_subject_with_statistics_per_subject(
+        root, monkeypatch):
+    import importlib
+    import sys
+
+    import rfl.experiments.plans.mi_eegnet_bn as ebn
+    import rfl.experiments.plans.mi_spdnet_bn as bn
+    import rfl.experiments.plans.mi_spdnet_bn_calib as bncal
+    monkeypatch.setenv("RFL_DATASET", "BNCI2014_001")
+    for mod in (bncal, bn, ebn):
+        importlib.reload(mod)
+    monkeypatch.setattr(bn, "calibrated", lambda: ("--use-batch-norm",))
+    monkeypatch.setattr(ebn, "calibrated", lambda: ("--use-batch-norm",))
+    for name in ("rfl.experiments.plans.mi_spdnet_bn_pooled",
+                 "rfl.experiments.plans.mi_eegnet_bn_pooled"):
+        sys.modules.pop(name, None)
+    spd = importlib.import_module("rfl.experiments.plans.mi_spdnet_bn_pooled")
+    eeg = importlib.import_module("rfl.experiments.plans.mi_eegnet_bn_pooled")
+    assert [c[0] for c in spd.PIPELINE] == [("mi_spdnet_bn_pooled", "sweep1"),
+                                            ("mi_eegnet_bn_pooled", "sweep1")]
+    for plan, arm in ((spd, "fed_spdnet_projavg_shared_bn_pooled"),
+                      (eeg, "fed_eegnet_fedavg_shared_bn_pooled")):
+        jobs = plan.STAGES["sweep1"]()
+        assert {j.arm for j in jobs} == {arm}
+        for j in jobs:
+            ns = _parse(j)
+            assert ns.subjects_per_client == 9 and ns.bn_per_subject
+            assert ns.use_batch_norm and not ns.local_fc
+    monkeypatch.delenv("RFL_DATASET")
+    for mod in (bncal, bn, ebn):
+        importlib.reload(mod)
