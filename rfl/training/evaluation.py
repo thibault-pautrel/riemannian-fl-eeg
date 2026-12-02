@@ -3,7 +3,7 @@
 import json
 import logging
 import os
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import torch
@@ -157,7 +157,8 @@ class Evaluator:
         criterion: nn.Module,
         device: torch.device,
         split_name: str,
-        run_name: str
+        run_name: str,
+        subjects: Optional[Sequence] = None,
     ) -> Dict[str, float]:
         """Evaluate, print a summary and save the metrics.
 
@@ -170,6 +171,8 @@ class Evaluator:
             device: Device.
             split_name: Split label, for example 'test'.
             run_name: Run label used in the file name.
+            subjects: The subject of each trial, in the order of `dataloader` (which
+                must not shuffle): adds 'per_subject_acc', {subject: accuracy}.
 
         Returns:
             The metrics of `evaluate` plus 'loss', 'accuracy' and 'confusion_matrix'.
@@ -202,6 +205,11 @@ class Evaluator:
             **metrics,
             'confusion_matrix': cm.tolist()
         }
+        if subjects is not None:
+            subjects = np.asarray(subjects)
+            hit = (np.asarray(preds) == np.asarray(labels))
+            results['per_subject_acc'] = {str(s): float(hit[subjects == s].mean())
+                                          for s in np.unique(subjects)}
 
         if self.save_dir:
             results_path = os.path.join(

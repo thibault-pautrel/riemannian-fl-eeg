@@ -18,8 +18,10 @@ colour gives the paradigm and the head (local, federated with a shared head, a s
 head re-fitted on each client, a personal head), the line style the normalisation
 (solid: batch norm kept on each client, dashed: shared batch norm, dotted: none). The
 table names each curve in full, for example "Federated · SPDNet · shared head · FedBN".
-The point "all" (no reduction) is drawn at the right of the axis. With --pairs, the per-seed differences (federated minus the best
-local arm of the same seed) give a 95 % interval on the gain.
+The point "all" (no reduction) is drawn at the right of the axis. With --pairs, each
+federated curve minus the best local curve (chosen on validation), per subject (each
+averaged over its seeds; per seed for IID clients): mean, Student 95 % interval and
+Holm-corrected Wilcoxon test (`paired_gain`).
 
     python -m rfl.analysis.datasize $RFL_RESULTS/mi_BNCI2014_001_datasize*/final \\
         --out datasize_BNCI2014_001
@@ -183,10 +185,19 @@ def plot(tab: pd.DataFrame, path: str, title: str = "") -> None:
 
 def paired_gain(df: pd.DataFrame) -> pd.DataFrame:
     """Per scenario, client partition and N: each federated curve (re-fitted heads
-    included) minus the best local curve of the same scenario and partition, chosen on
-    its mean, paired by seed. With subject clients the local curves are TS+LR and the
-    networks. With IID clients they are the networks only, since TS+LR has no IID run."""
-    t = []
+    included) minus the best local curve of the same scenario and partition.
+
+    The best local curve is chosen on its validation accuracy (mean over the seeds),
+    never on the test. With subject clients the unit is the subject: the difference of
+    its test accuracies, each averaged over its seeds, then the mean over the subjects
+    with a Student 95 % interval and a Wilcoxon signed-rank test, Holm-corrected over the
+    federated curves of the scenario. With IID clients a client is no subject: the unit
+    is the seed (the client mean accuracy). TS+LR has no IID run."""
+    from scipy.stats import t as student, wilcoxon
+
+    from rfl.analysis.results import subject_rows
+    from rfl.analysis.stats import holm_bonferroni
+    runs = []
     for _, r in df.iterrows():
         p = parse_arm(r["arm"])
         if p["scenario"] in (None, "full"):
@@ -194,30 +205,57 @@ def paired_gain(df: pd.DataFrame) -> pd.DataFrame:
         scope = str(r["scope"]).replace("+refit", "")
         clients = r["clients"] if isinstance(r["clients"], str) else "subject"
         tag = " · IID clients" if clients == "iid" else ""
-        base = {"scenario": p["scenario"], "clients": clients, "seed": r["seed"]}
-        t.append({**base, "curve": label(r["model"], scope, p["norm"]) + tag,
-                  "acc": 100 * r["reduced_test_acc"]})
+        base = {"scenario": p["scenario"], "clients": clients, "seed": r["seed"],
+                "path": r["path"], "val": r["reduced_val_acc"]}
+        runs.append({**base, "curve": label(r["model"], scope, p["norm"]) + tag,
+                     "acc": 100 * r["reduced_test_acc"], "refit": False})
         if str(r["scope"]).endswith("+refit") and not pd.isna(r["reduced_refit_test_acc"]):
-            t.append({**base, "curve": label(r["model"], "shared+refit", p["norm"]) + tag,
-                      "acc": 100 * r["reduced_refit_test_acc"]})
-    t = pd.DataFrame(t)
+            runs.append({**base, "curve": label(r["model"], "shared+refit", p["norm"]) + tag,
+                         "acc": 100 * r["reduced_refit_test_acc"], "refit": True})
+    t = pd.DataFrame(runs)
     if t.empty:
         return t
+    subj = subject_rows(df)
+    subj = subj[subj.reduced] if not subj.empty else subj
     out = []
     for (scen, clients), d in t.groupby(["scenario", "clients"]):
-        piv = d.pivot_table(index="seed", columns="curve", values="acc")
-        local = [c for c in piv.columns if c.startswith("Local")]
-        if not local:
+        local = [c for c in d.curve.unique() if c.startswith("Local")]
+        vals = d[d.curve.isin(local)].groupby("curve").val.mean().dropna()
+        if vals.empty:
             continue
-        best_local = piv[local].mean().idxmax()
-        for c in piv.columns:
-            if c.startswith("Federated"):
-                diff = (piv[c] - piv[best_local]).dropna()
-                if len(diff) >= 2:
-                    se = diff.std(ddof=1) / math.sqrt(len(diff))
-                    out.append({"scenario": scen, "clients": clients, "curve": c,
-                                "vs": best_local,
-                                "gain": diff.mean(), "ci95": 1.96 * se, "n": len(diff)})
+        best = vals.idxmax()
+
+        def unit_values(curve):
+            dc = d[d.curve == curve]
+            if clients == "iid":
+                return dc.groupby("seed").acc.mean()
+            s = subj[subj.path.isin(dc.path)]
+            col = "refit_acc" if dc.refit.iloc[0] else "acc"
+            return 100 * s.dropna(subset=[col]).groupby("subject")[col].mean()
+
+        ref = unit_values(best)
+        rows = []
+        for c in d.curve.unique():
+            if not c.startswith("Federated"):
+                continue
+            v = unit_values(c)
+            diff = (v - ref).dropna()
+            if len(diff) < 2:
+                continue
+            se = diff.std(ddof=1) / math.sqrt(len(diff))
+            try:
+                p = float(wilcoxon(diff.to_numpy()).pvalue) if len(diff) >= 6 else math.nan
+            except ValueError:
+                p = 1.0
+            rows.append({"scenario": scen, "clients": clients, "curve": c, "vs": best,
+                         "unit": "seed" if clients == "iid" else "subject",
+                         "gain": diff.mean(),
+                         "ci95": float(student.ppf(0.975, len(diff) - 1)) * se,
+                         "n": len(diff), "p_value": p})
+        ok = [r for r in rows if np.isfinite(r["p_value"])]
+        for r, q in zip(ok, holm_bonferroni([r["p_value"] for r in ok])):
+            r["p_holm"] = q
+        out += rows
     return pd.DataFrame(out)
 
 
@@ -265,9 +303,10 @@ def main(argv=None) -> None:
             print(piv.to_string())
         if a.pairs:
             gains = paired_gain(df)
-            print("\nfederated minus the best local curve, paired by seed (95 % interval):")
-            print(gains.round(2).to_string(index=False) if not gains.empty
-                  else "  (needs at least two seeds per arm)")
+            print("\nfederated minus the best local curve (chosen on validation), per "
+                  "subject (95 % Student interval, Wilcoxon, Holm):")
+            print(gains.round(3).to_string(index=False) if not gains.empty
+                  else "  (needs at least two units per arm)")
     print(f"\nwritten: {a.out}.csv " + " ".join(figures))
 
 

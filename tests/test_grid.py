@@ -737,8 +737,9 @@ def test_run_one_keeps_the_batch_norm_prints_out_of_run_log(tmp_path):
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0, r.stderr
     log = (d / "run.log").read_text()
+    # The debug print of the library is silenced (rfl/models/spdnet.py); log_filter
+    # stays as a safety net.
     assert "tensor(" not in log and (d / "fl_results.json").exists()
-    assert "[log_filter] removed" in log
     assert (d / "exit_code").read_text().strip() == "0"
 
 

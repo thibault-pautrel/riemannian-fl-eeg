@@ -164,6 +164,18 @@ def prepare_centralized_data(
         split_data = {'train': (X[tr], y[tr]), 'val': (X[va], y[va]),
                       'test': (X[np.sort(te)], y[np.sort(te)])}
     
+    # The subject of each test trial, in the order of split_data['test'] (trials in
+    # index order): per-subject test accuracies (test_metrics.per_subject_acc).
+    test_subjects = None
+    if split_type == 'random':
+        from rfl.data.data_utils import split_indices
+        subject_all = np.asarray(meta.reset_index(drop=True)['subject'])
+        test_idx = np.sort(split_indices(y, val_size, test_size, data_split_seed, strata)[2])
+        if config is not None and config.target_subjects:
+            test_idx = test_idx[~np.isin(subject_all[test_idx], list(config.target_subjects))]
+        test_subjects = subject_all[test_idx]
+        assert len(test_subjects) == len(split_data['test'][1])
+
     n_channels = X.shape[1]
     n_timepoints = X.shape[2]
     n_classes = len(np.unique(y))
@@ -184,6 +196,7 @@ def prepare_centralized_data(
         'dataset_name': dataset_name,
         'subjects': subjects,
         'targets': targets,              # rfl/experiments/loso.py, not written to disk
+        'test_subjects': test_subjects,  # subject of each test trial, or None
     }
     
     print(f"\n{'='*70}")
@@ -403,7 +416,8 @@ def run_centralized_experiment(
         criterion=criterion,
         device=device,
         split_name='test',
-        run_name=config.run_name
+        run_name=config.run_name,
+        subjects=info.get('test_subjects'),
     )
     
     final_results = {
@@ -449,6 +463,9 @@ def run_centralized_experiment(
             'precision_macro': test_results['precision_macro'],
             'recall_macro': test_results['recall_macro'],
             'loss': test_results['loss'],
+            # Accuracy of each subject on its test trials (the unit of the paired tests
+            # over subjects, rfl/analysis/results.py:subject_rows).
+            'per_subject_acc': test_results.get('per_subject_acc'),
         },
         'target_metrics': target_metrics,
         'per_class_metrics': {

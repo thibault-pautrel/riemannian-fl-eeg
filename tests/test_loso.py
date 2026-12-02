@@ -272,6 +272,10 @@ def test_centralized_run_sets_the_targets_apart(fake_moabb, tmp_path):
     assert tm["subjects"] == [4]
     assert {(x["n"], x["head"]) for x in tm["records"]} == {
         (0, "shared"), (5, "shared"), (5, "shared_ft"), (5, "local")}
+    # Per-subject test accuracies of the sources, consistent with the pooled one.
+    per = r["test_metrics"]["per_subject_acc"]
+    assert set(per) == {"1", "2", "3"}
+    assert np.mean(list(per.values())) == pytest.approx(r["test_metrics"]["accuracy"])
 
 
 def test_tslr_loso(fake_moabb, tmp_path):

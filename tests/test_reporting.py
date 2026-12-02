@@ -185,9 +185,28 @@ def test_final_runs_are_paired_across_arms_with_their_own_hyperparameters(tmp_pa
     for col in ("hidden_dim", "clip_C", "weight_decay", "local_epochs"):
         assert col in df.columns
     out = tmp_path / "out"
-    assert stats.main([str(tmp_path), "--out-dir", str(out)]) in (0, None)
+    assert stats.main([str(tmp_path), "--unit", "seed", "--metric", "test_acc",
+                       "--out-dir", str(out)]) in (0, None)
     pw = pd.read_csv(out / "pairwise_test_acc.csv")
     assert len(pw) == 1 and pw["n_pairs"].iloc[0] == 6
+
+
+def test_paired_tests_over_subjects_average_each_subject_over_its_seeds(tmp_path):
+    """Unit subject: the accuracy of each subject's client, averaged over its seeds."""
+    from rfl.analysis.results import subject_rows
+    rng = np.random.default_rng(0)
+    for s in range(3):
+        for agg, base in (("projavg", 0.7), ("retavg", 0.6)):
+            d = _write_fed(tmp_path, f"spdnet_{agg}/seed{s}", seed=s, acc=base, agg=agg)
+            path = os.path.join(d, "fl_results.json")
+            r = json.load(open(path))
+            r["fl_info"] = {"client_subjects": [[k] for k in range(1, 9)]}
+            r["final_metrics"]["per_client_test_acc"] = list(base + 0.05 * rng.random(8))
+            json.dump(r, open(path, "w"))
+    rows = subject_rows(load_runs(str(tmp_path)))
+    assert len(rows) == 2 * 3 * 8 and set(rows.subject) == set(range(1, 9))
+    pw = stats.paired_pairwise(rows, "acc", "aggregation", [], min_pairs=6, unit="subject")
+    assert len(pw) == 1 and pw["n_pairs"].iloc[0] == 8 and pw["mean_diff"].iloc[0] > 0
 
 
 def test_per_client_accuracy_columns(tmp_path):

@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Paired significance tests between the levels of one factor, matched by seed.
+"""Paired significance tests between the levels of one factor.
 
-Within a seed, every arm shares the same data split and the same initialisation, so the
-runs of two arms are paired. For each group of runs (``--by``), the script compares the
-levels of one factor (``--factor``, the aggregation rule by default):
+The unit (``--unit``) is the subject by default: the test accuracy of a subject's client,
+averaged over the seeds it has, so the tests concern the population of subjects. The
+seeds are resampled splits with overlapping training sets (Nadeau & Bengio, 2003):
+paired by seed (``--unit seed``), the tests only concern the variance of the split and
+of the initialisation for these subjects. For each group of runs (``--by``), the script
+compares the levels of one factor (``--factor``, the aggregation rule by default):
 
-* pairwise Wilcoxon signed-rank tests on the seeds common to both levels, with the
+* pairwise Wilcoxon signed-rank tests on the units common to both levels, with the
   Holm-Bonferroni correction within each group, and three effect sizes: median paired
   difference, win rate, matched-pairs rank-biserial correlation,
 * a Friedman test across all levels when there are at least three, on the seeds common
@@ -59,29 +62,35 @@ def rank_biserial(diff: np.ndarray) -> float:
     return float((w_plus - w_minus) / (w_plus + w_minus))
 
 
-def paired_values(a: pd.DataFrame, b: pd.DataFrame,
-                  metric: str) -> Tuple[np.ndarray, np.ndarray, List]:
-    """Values of two levels on their common seeds where both are finite.
+def paired_values(a: pd.DataFrame, b: pd.DataFrame, metric: str,
+                  unit: str = "seed") -> Tuple[np.ndarray, np.ndarray, List]:
+    """Values of two levels on their common units (seeds or subjects) where both are
+    finite.
 
     Raises:
-        ValueError: if a level holds two runs of the same seed. They differ in more
-            than the seed, and pairing would pick one of them arbitrarily.
+        ValueError: if a level holds two runs of the same seed (and subject). They
+            differ in more than the seed, and pairing would pick one arbitrarily.
     """
+    key = ["seed"] if unit == "seed" else ["subject", "seed"]
     for name, d in (("first", a), ("second", b)):
-        if d["seed"].duplicated().any():
+        if d.duplicated(key).any():
             raise ValueError(
                 f"the {name} level holds several runs per seed (configurations "
                 f"{sorted(d['config_id'].unique()) if 'config_id' in d else '?'}). Add "
                 "grouping columns (--by) or filter the runs (--where).")
-    ma = a.set_index("seed")[metric]
-    mb = b.set_index("seed")[metric]
-    seeds = [s for s in sorted(set(ma.index) & set(mb.index))
+    if unit == "seed":
+        ma, mb = a.set_index("seed")[metric], b.set_index("seed")[metric]
+    else:                                   # each subject: its mean over its seeds
+        ma, mb = (d[np.isfinite(d[metric])].groupby("subject")[metric].mean()
+                  for d in (a, b))
+    units = [s for s in sorted(set(ma.index) & set(mb.index))
              if np.isfinite(ma[s]) and np.isfinite(mb[s])]
-    return ma.loc[seeds].to_numpy(), mb.loc[seeds].to_numpy(), seeds
+    return ma.loc[units].to_numpy(), mb.loc[units].to_numpy(), units
 
 
 def paired_pairwise(df: pd.DataFrame, metric: str, factor: str, by: List[str], *,
-                    baseline: Optional[str] = None, min_pairs: int = 6) -> pd.DataFrame:
+                    baseline: Optional[str] = None, min_pairs: int = 6,
+                    unit: str = "seed") -> pd.DataFrame:
     """Pairwise paired Wilcoxon tests between the levels of ``factor`` within each group.
 
     Args:
@@ -90,7 +99,9 @@ def paired_pairwise(df: pd.DataFrame, metric: str, factor: str, by: List[str], *
         factor: column whose levels are compared.
         by: columns defining the groups.
         baseline: if given and present in a group, compare every level to it only.
-        min_pairs: pairs with fewer common seeds are reported without a test.
+        min_pairs: pairs with fewer common units are reported without a test.
+        unit: 'seed' (one row per run) or 'subject' (rows of results.subject_rows:
+            each subject averaged over its seeds).
 
     Returns:
         One row per (group, level, other level), with ``median_diff``, ``mean_diff``,
@@ -107,7 +118,8 @@ def paired_pairwise(df: pd.DataFrame, metric: str, factor: str, by: List[str], *
                  if baseline in levels else list(combinations(levels, 2)))
         group_rows = []
         for a, b in pairs:
-            va, vb, seeds = paired_values(g[g[factor] == a], g[g[factor] == b], metric)
+            va, vb, seeds = paired_values(g[g[factor] == a], g[g[factor] == b], metric,
+                                          unit)
             rec = dict(zip(by, gkey), metric=metric, level=a, vs=b, n_pairs=len(seeds))
             if len(seeds) < min_pairs:
                 rec.update(p_value=np.nan, note=f"fewer than {min_pairs} pairs")
@@ -133,7 +145,8 @@ def paired_pairwise(df: pd.DataFrame, metric: str, factor: str, by: List[str], *
 
 
 def friedman_omnibus(df: pd.DataFrame, metric: str, factor: str, by: List[str], *,
-                     min_common: int = 6) -> Tuple[pd.DataFrame, Dict[Tuple, pd.DataFrame]]:
+                     min_common: int = 6, unit: str = "seed"
+                     ) -> Tuple[pd.DataFrame, Dict[Tuple, pd.DataFrame]]:
     """Friedman test across the levels of ``factor`` within each group of three or more.
 
     Returns:
@@ -149,11 +162,13 @@ def friedman_omnibus(df: pd.DataFrame, metric: str, factor: str, by: List[str], 
         gkey = gkey if isinstance(gkey, tuple) else (gkey,)
         if g[factor].nunique() < 3:
             continue
-        if g.duplicated(["seed", factor]).any():
+        key = ["seed", factor] if unit == "seed" else ["subject", "seed", factor]
+        if g.duplicated(key).any():
             raise ValueError("a level holds several runs per seed: add grouping "
                              "columns (--by) or filter the runs (--where).")
-        wide = g.pivot_table(index="seed", columns=factor, values=metric,
-                             aggfunc="first").dropna(how="any")
+        wide = g.pivot_table(index="seed" if unit == "seed" else "subject",
+                             columns=factor, values=metric,
+                             aggfunc="first" if unit == "seed" else "mean").dropna(how="any")
         rec = dict(zip(by, gkey), metric=metric, n_levels=wide.shape[1],
                    n_common_seeds=len(wide))
         if len(wide) < min_common:
@@ -192,7 +207,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(allow_abbrev=False, description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("roots", nargs="+", help="Directories searched for result files.")
-    p.add_argument("--metric", default="test_acc")
+    p.add_argument("--unit", default="subject", choices=["subject", "seed"],
+                   help="subject: the test accuracy of each subject's client, averaged "
+                        "over its seeds (subject clients only); seed: one value per run "
+                        "(--metric).")
+    p.add_argument("--metric", default="client_mean_acc",
+                   help="With --unit seed: the column compared.")
     p.add_argument("--factor", default="aggregation", choices=ID_COLUMNS,
                    help="Column whose levels are compared.")
     p.add_argument("--by", nargs="+", default=None, choices=ID_COLUMNS,
@@ -206,6 +226,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     df = apply_filters(load_runs(*args.roots), args.where)
+    df = df[~df.diverged.fillna(False).astype(bool)]
+    if args.unit == "subject":
+        from rfl.analysis.results import subject_rows
+        rows = subject_rows(df)
+        if rows.empty:
+            print("no subject client in these runs (synthetic or IID clients, centralised "
+                  "runs without per-subject accuracies): unit seed")
+            args.unit = "seed"
+        else:
+            df, args.metric = rows, "acc"
     if args.factor == "eps":
         # A non-private run is eps = inf: compare it with the private levels.
         df["eps"] = df["eps"].fillna(float("inf"))
@@ -218,13 +248,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         pw = paired_pairwise(df, args.metric, args.factor, by, baseline=baseline,
-                             min_pairs=args.min_pairs)
+                             min_pairs=args.min_pairs, unit=args.unit)
         fr, nemenyi = friedman_omnibus(df, args.metric, args.factor, by,
-                                       min_common=args.min_pairs)
+                                       min_common=args.min_pairs, unit=args.unit)
     except ValueError as e:
         raise SystemExit(f"stats: {e}") from None
-    print(f"Paired Wilcoxon on {args.metric} across {args.factor}, Holm-corrected per "
-          f"group (* p_holm < 0.05), {len(df)} runs")
+    print(f"Paired Wilcoxon on {args.metric} across {args.factor}, unit {args.unit}, "
+          f"Holm-corrected per group (* p_holm < 0.05), {len(df)} rows")
     print_pairwise(pw, by)
     if not fr.empty:
         print(f"\nFriedman test across {args.factor}")

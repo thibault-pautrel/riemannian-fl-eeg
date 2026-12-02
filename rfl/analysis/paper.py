@@ -7,6 +7,8 @@ _datasize, _datasize_eegnet, _datasize_iid, _datasize_iid_eegnet, and with --los
 _loso_eegnet, _loso_tslr) and writes, for the studies that have runs:
 
     tab_bn.tex                 batch norm: client mean test accuracy of every arm
+    tab_bn_tests.tex, bn_tests.csv
+                               batch norm: paired tests over the subjects (`bn_tests`)
     tab_bn_clients_<model>.tex batch norm: test accuracy of each subject
     fig_bn_rounds.tex          batch norm: client mean test accuracy against the round
     tab_datasize.tex           data quantity: accuracy against N (scenario U), subject
@@ -182,6 +184,62 @@ def client_details(df: pd.DataFrame) -> pd.DataFrame:
                          "subjects": "+".join(str(x) for x in s),
                          "test_acc": 100 * a if a is not None else math.nan})
     return pd.DataFrame(rows)
+
+
+def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
+    """Paired tests of the batch-norm study over the subjects (subject clients): each
+    federated head against the local models of the same normalisation, and each
+    normalisation against no batch norm for the same head. A subject's accuracy is
+    averaged over its seeds; Wilcoxon signed-rank over the subjects, Student 95 %
+    interval of the mean difference, Holm within each network."""
+    from scipy.stats import t as student, wilcoxon
+
+    from rfl.analysis.stats import holm_bonferroni
+    d = det[det.clients == "subject"].copy()
+    if d.empty:
+        return pd.DataFrame()
+    d["norm"] = d.arch.map(norm_of)
+    d["head"] = d.scope.str.replace("+refit", "", regex=False)
+    acc = d.groupby(["model", "head", "norm", "subjects"]).test_acc.mean()
+    pairs = [((h, n), ("local", n)) for h in ("fedper", "shared") for n in NORMS]
+    pairs += [((h, n), (h, "nobn")) for h in ("local", "fedper", "shared")
+              for n in ("bn", "shared")]
+    rows = []
+    for m in MODELS:
+        group = []
+        for a, b in pairs:
+            if (m, *a) not in acc.index or (m, *b) not in acc.index:
+                continue
+            diff = (acc.loc[(m, *a)] - acc.loc[(m, *b)]).dropna()
+            if len(diff) < 2:
+                continue
+            se = diff.std(ddof=1) / math.sqrt(len(diff))
+            try:
+                p = float(wilcoxon(diff.to_numpy()).pvalue) if len(diff) >= 6 else math.nan
+            except ValueError:                # every difference is zero
+                p = 1.0
+            group.append({"model": m, "arm": f"{HEADS[a[0]]}, {NORMS[a[1]]}",
+                          "vs": f"{HEADS[b[0]]}, {NORMS[b[1]]}", "n": len(diff),
+                          "diff": diff.mean(),
+                          "ci95": float(student.ppf(0.975, len(diff) - 1)) * se,
+                          "win": float((diff > 0).mean()), "p_value": p})
+        ok = [r for r in group if np.isfinite(r["p_value"])]
+        for r, q in zip(ok, holm_bonferroni([r["p_value"] for r in ok])):
+            r["p_holm"] = q
+        rows += group
+    return pd.DataFrame(rows)
+
+
+def bn_tests_table(t: pd.DataFrame) -> List[str]:
+    lines = ["\\begin{tabular}{lllrrrr}", "\\toprule",
+             "Net. & Arm & vs & $\\Delta$ (pp) & 95\\,\\% CI & win & $p_\\mathrm{Holm}$ \\\\",
+             "\\midrule"]
+    for r in t.to_dict("records"):
+        q = r.get("p_holm", math.nan)
+        p = "--" if not np.isfinite(q) else (f"\\textbf{{{q:.3f}}}" if q < 0.05 else f"{q:.3f}")
+        lines.append(f"{MODELS[r['model']]} & {r['arm']} & {r['vs']} & {r['diff']:+.1f} & "
+                     f"$\\pm${r['ci95']:.1f} & {r['win']:.2f} & {p} \\\\")
+    return lines + ["\\bottomrule", "\\end{tabular}"]
 
 
 def client_table(det: pd.DataFrame, model: str) -> Optional[List[str]]:
@@ -397,7 +455,14 @@ def datasize_figure(t: pd.DataFrame, path: Path) -> bool:
 
 CAPTIONS = {
     "tab_bn": "Batch-norm study: client mean test accuracy (\\%), mean $\\pm$ std over "
-              "the seeds. Best mean of each row and network in bold.",
+              "the seeds, the number of seeds in brackets when runs diverged (left "
+              "out). Best mean of each row and network in bold. The centralised row is "
+              "the accuracy on the pooled test trials.",
+    "tab_bn_tests": "Batch-norm study, subject clients: paired comparisons over the "
+                    "subjects (accuracy of a subject averaged over its seeds). $\\Delta$: "
+                    "mean difference, with its Student 95\\,\\% interval; win: share of "
+                    "subjects improved; Wilcoxon signed-rank test, Holm within each "
+                    "network.",
     "tab_bn_clients_spdnet": "Batch-norm study, SPDNet, subject clients: test accuracy of "
                              "each subject (\\%). Best mean of each row in bold.",
     "tab_bn_clients_eegnet": "Batch-norm study, EEGNet, subject clients: test accuracy of "
@@ -427,7 +492,7 @@ def document(out: Path, dataset: str) -> Path:
     captions = {**CAPTIONS, **LO.CAPTIONS, **LO.subject_captions(out)}
     loso = ["tab_loso", "fig_loso", "tab_loso_tests",
             *sorted(p.stem for p in out.glob("tab_loso_subjects_*.tex"))]
-    for title, names in (("Batch norm", ("tab_bn", "tab_bn_clients_spdnet",
+    for title, names in (("Batch norm", ("tab_bn", "tab_bn_tests", "tab_bn_clients_spdnet",
                                          "tab_bn_clients_eegnet", "fig_bn_rounds")),
                          ("Data quantity", ("tab_datasize", "fig_datasize")),
                          ("Inter-subject", loso)):
@@ -482,6 +547,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         _write(out / "tab_bn.tex", bn_table(bn_cells(bn)))
         det = client_details(bn)
         details.append(det.assign(study="bn"))
+        tests = bn_tests(det) if not det.empty else pd.DataFrame()
+        if not tests.empty:
+            tests.to_csv(out / "bn_tests.csv", index=False)
+            _write(out / "tab_bn_tests.tex", bn_tests_table(tests))
         for m in MODELS:
             lines = client_table(det, m) if not det.empty else None
             if lines:

@@ -318,3 +318,45 @@ def varying_columns(df: pd.DataFrame, exclude: Iterable[str] = ("seed",)) -> Lis
     """Identification columns that take more than one value in ``df``."""
     return [c for c in ID_COLUMNS
             if c not in set(exclude) and df[c].nunique(dropna=False) > 1]
+
+
+def subject_rows(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per run of ``df`` and subject: the run's identification columns, the
+    subject, its test accuracy (``acc``), that of its re-fitted head if any
+    (``refit_acc``), and ``reduced`` (the subject's client is among the reduced clients
+    of a data-quantity run).
+
+    A federated or TS+LR run gives one row per client of one subject (subject clients;
+    an IID client mixes subjects and gives none). A centralised run gives one row per
+    subject when it recorded ``test_metrics.per_subject_acc`` (runs before that field:
+    none). This is the unit of the paired tests over subjects (rfl/analysis/stats.py).
+    """
+    rows = []
+    for _, r in df.iterrows():
+        ident = {c: r[c] for c in ID_COLUMNS if c in r} | {"path": r["path"]}
+        for name, kind in RESULT_FILES.items():
+            f = os.path.join(r["path"], name)
+            if os.path.exists(f):
+                break
+        else:
+            continue
+        with open(f) as fh:
+            res = json.load(fh)
+        if kind == "centralized":
+            per = (res.get("test_metrics") or {}).get("per_subject_acc") or {}
+            rows += [{**ident, "subject": int(s), "acc": a, "reduced": True}
+                     for s, a in per.items() if a is not None]
+            continue
+        info = res.get("fl_info") or {}
+        subjects = info.get("client_subjects") or []
+        acc = (res.get("final_metrics") or {}).get("per_client_test_acc") or []
+        refit = ((res.get("personalized_metrics") or {})
+                 .get("personalized_per_client_test_acc") or [])
+        red = set(info.get("reduced_clients") or range(len(acc)))
+        for i, a in enumerate(acc):
+            if a is None or i >= len(subjects) or len(subjects[i]) != 1:
+                continue
+            rows.append({**ident, "subject": int(subjects[i][0]), "acc": a,
+                         "refit_acc": refit[i] if i < len(refit) else None,
+                         "reduced": i in red})
+    return pd.DataFrame(rows)
