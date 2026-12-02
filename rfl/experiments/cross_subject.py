@@ -12,10 +12,12 @@ study (registry value, or for Liu2024 its within-subject calibration on every su
 Split. The trials of every subject are split with the split of the run
 (rfl/data/data_utils.py:trial_split; the plans split each subject on its own,
 --split-mode subject), then the targets are set apart (`split_targets`). The sources
-keep their training, validation and test trials. From the training and validation
-trials of a target, N labeled trials per class are drawn with the procedure of the
-data-quantity study (rfl/data/reduction.py:reduce_pool, generator of the subject's
-position and the run seed), nested in N. A target then has:
+keep their training, validation and test trials. The split of a target plays no role:
+from all its trials, N labeled trials per class are drawn with the procedure of the
+data-quantity study (rfl/data/reduction.py:reduce_pool), nested in N. With
+--calibration-order chronological (the plans), they are the first N trials of each
+class in recording order, as a calibration at the start of a session. With 'random',
+they are drawn with the generator of the subject's position and the run seed. A target then has:
 
     pool    all its trials, without their labels: the statistics of its recording
     test    all its trials outside the labeled ones of the largest N, the same for
@@ -28,8 +30,9 @@ next fold, or of the next two with one subject per fold (`validation_subjects`),
 held out of the sources: they never train either.
 Every epoch or round, the model a new subject would receive (`new_subject_model`) is
 scored on them as in the adaptation with labels: batch-norm statistics recomputed on
-the subject's trials, a new head fitted on PROBE_N = 5 labeled trials per class (drawn
-once per subject and seed, C = PROBE_C, features standardised on the subject's trials so
+the subject's trials, a new head fitted on PROBE_N = 5 labeled trials per class (taken
+as the targets' labeled trials, chronological or drawn once per subject and seed,
+C = PROBE_C, features standardised on the subject's trials so
 that the loss does not follow their scale), scored on its other trials. The criterion is
 the same for every arm, with or without a shared head, so that the arms compared are
 tuned for the same task. TS+LR is the exception: its features do not depend on its C,
@@ -288,15 +291,13 @@ def split_targets(X_all: np.ndarray, y_all: np.ndarray, subject_of: np.ndarray,
     """The Target of each subject of config.target_subjects (module docstring, Split)."""
     from rfl.data.reduction import reduce_pool, subject_rng
     subject_of = np.asarray(subject_of)
-    train_set, val_set = set(train_idx), set(val_idx)
     out = []
     for sub in config.target_subjects:
-        pool = np.flatnonzero(subject_of == sub)          # all its trials, sorted
-        tr = [int(i) for i in pool if i in train_set]
-        va = [int(i) for i in pool if i in val_set]
+        pool = np.flatnonzero(subject_of == sub)          # all its trials, in time order
         labeled = {}
         for n in sorted(int(n) for n in config.target_ns if int(n) > 0):
-            ktr, kva, _ = reduce_pool(tr, va, y_all, n, float(config.calibration_val_fraction),
+            ktr, kva, _ = reduce_pool(pool.tolist(), [], y_all, n,
+                                      float(config.calibration_val_fraction),
                                       config.calibration_order,
                                       subject_rng(config.seed, list(all_subjects).index(sub)))
             labeled[n] = np.searchsorted(pool, np.sort(np.array(ktr + kva, dtype=int)))
@@ -583,13 +584,18 @@ def _client_dp(config) -> bool:
         getattr(config, "dp_level", "record") == "client"
 
 
-def probe_split(y: np.ndarray, n: int, seed: int) -> Tuple[np.ndarray, np.ndarray]:
-    """(labeled, scored) positions: n trials per class drawn with `seed` (at most all
-    but one of a class), the rest scored."""
+def probe_split(y: np.ndarray, n: int, seed: int,
+                order: str = "random") -> Tuple[np.ndarray, np.ndarray]:
+    """(labeled, scored) positions: n trials per class (at most all but one of a class),
+    the first ones in recording order ('chronological') or drawn with `seed`
+    ('random'), the rest scored."""
     rng = np.random.default_rng(seed)
-    lab = np.concatenate([rng.choice(np.flatnonzero(y == c),
-                                     min(n, max(1, int((y == c).sum()) - 1)), replace=False)
-                          for c in np.unique(y)])
+
+    def first(c):
+        pos = np.flatnonzero(y == c)
+        k = min(n, max(1, len(pos) - 1))
+        return pos[:k] if order == "chronological" else rng.choice(pos, k, replace=False)
+    lab = np.concatenate([first(c) for c in np.unique(y)])
     return np.sort(lab), np.setdiff1d(np.arange(len(y)), lab)
 
 
@@ -606,7 +612,8 @@ def subject_validation(model, held: Sequence[Held], config, device) -> Dict[str,
     for h in held:
         if h.ds is None:                 # the covariances and the draw, computed once
             h.ds = _dataset(config, h.X, h.y)
-            h.probe = probe_split(np.asarray(h.y), PROBE_N, _cv_seed(config, h.subject))
+            h.probe = probe_split(np.asarray(h.y), PROBE_N, _cv_seed(config, h.subject),
+                                  config.calibration_order)
         m = recalibrated(model, h.ds, device) if has_bn else model
         F, y = features(m, h.ds, device), np.asarray(h.y)
         # Features standardised on all the subject's trials (unlabeled), so that the
@@ -730,9 +737,10 @@ def validation_subjects(dataset: str, fold: int) -> List[int]:
 
 def fold_args(dataset: str, fold: int, floors: bool) -> Tuple[str, ...]:
     """The arguments of every run of a fold: the split per subject (the split of a
-    client-level DP run, data_utils.split_by_subject), its targets, its validation
-    subjects and its own ReEig floors."""
-    out = ("--split-mode", "subject", "--target-subjects", *map(str, folds(dataset)[fold]),
+    client-level DP run, data_utils.split_by_subject), the calibration trials in
+    recording order, its targets, its validation subjects and its own ReEig floors."""
+    out = ("--split-mode", "subject", "--calibration-order", "chronological",
+           "--target-subjects", *map(str, folds(dataset)[fold]),
            "--val-subjects", *map(str, validation_subjects(dataset, fold)))
     return out + (("--floors-file", floors_path(dataset, fold)) if floors else ())
 

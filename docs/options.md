@@ -168,12 +168,14 @@ Does a model trained on some subjects generalise to a subject that training neve
   not depend on C, so a probe could not choose it.
 - Nested tuning. Every fold is calibrated and tuned on its own validation subjects, and
   its ReEig floors leave out its targets and validation subjects. The BiMap dimension
-  comes from the batch-norm study, except for Liu2024, where each fold chooses it
-  among 8, 12, 16 and 20 on its validation subjects.
+  comes from the batch-norm study (for Liu2024, its within-subject calibration): this
+  architectural choice saw every subject, on another task.
 - Split. Each subject is split on its own (`--split-mode subject`), so that replacing
   one subject's data changes no other split. A target's pool is all its trials,
-  unlabeled. Its N labeled trials per class are drawn from its training and validation
-  trials, nested in N. Its test set is every trial outside the labeled trials at the
+  unlabeled. Its N labeled trials per class are the first N of each class in recording
+  order (`--calibration-order chronological`), as a calibration at the start of a
+  session, nested in N. The probe of the validation subjects takes its 5 trials per
+  class the same way. Its test set is every trial outside the labeled trials at the
   largest N: the same for every arm and every N. The statistics recomputed on the pool
   thus see the test trials, without their labels (transductive adaptation).
 - Training. Adam (betas 0.9 and 0.999), its learning rate tuned per fold, with the

@@ -87,7 +87,7 @@ def _cfg(**kw):
     return SimpleNamespace(**base)
 
 
-def test_target_split_is_disjoint_nested_and_that_of_the_datasize_study():
+def test_target_split_is_nested_and_drawn_as_in_the_datasize_study():
     from rfl.data.data_utils import split_indices
     from rfl.data.reduction import reduce_pool, subject_rng
     X, y, meta = _fake_eeg()
@@ -104,9 +104,9 @@ def test_target_split_is_disjoint_nested_and_that_of_the_datasize_study():
         assert all((y[list(kept)] == c).sum() == n for c in range(4))
         assert prev <= kept                                        # nested in N
         prev = kept
-        own = [i for i in tr if subj[i] == 2], [i for i in va if subj[i] == 2]
-        a, b, _ = reduce_pool(*own, y, n, 0.2, "random", subject_rng(3, 1))
-        assert kept == set(a + b)                                  # the datasize trials
+        a, b, _ = reduce_pool(np.flatnonzero(subj == 2).tolist(), [], y, n, 0.2, "random",
+                              subject_rng(3, 1))
+        assert kept == set(a + b)                   # the datasize draw, over all its trials
     assert set(test) == set(pool) - prev                           # the rest, at max N
 
 
@@ -597,7 +597,8 @@ def test_validation_subjects_are_the_next_fold_and_leave_the_floors():
         assert L.validation_subjects("Cho2017", k) == f[(k + 1) % len(f)]
     assert L.validation_subjects("BNCI2014_001", 0) == [2, 3]     # two single folds
     args = L.fold_args("BNCI2014_001", 8, floors=False)
-    assert args == ("--split-mode", "subject", "--target-subjects", "9",
+    assert args == ("--split-mode", "subject", "--calibration-order", "chronological",
+                    "--target-subjects", "9",
                     "--val-subjects", "1", "2")
     cfg = SimpleNamespace(target_subjects=[4], target_role="adapt", val_subjects=[3])
     assert L.members([1, 2, 3, 4], cfg) == [1, 2]
@@ -771,7 +772,7 @@ def test_cross_subject_plans_tune_every_fold_on_its_validation_subjects(root, xs
         assert ns.floors_file == L.floors_path("Cho2017", k)
         assert ns.reeig_percentile == 5 and ns.bn_momentum == 0.3
         assert ns.bn_recalibrate and not ns.target_ns and ns.optimizer == "adam"
-        assert ns.split_mode == "subject"
+        assert ns.split_mode == "subject" and ns.calibration_order == "chronological"
         assert ns.val_subjects == L.validation_subjects("Cho2017", k)
         assert ns.target_group_size == 5
         if "_bnshared_" in j.arm:
@@ -809,10 +810,10 @@ def test_cross_subject_eegnet_tslr_and_small_datasets(root, xsubj):
     calib, main, *_ = xsubj("PhysionetMI", RFL_XSUBJ_K="5", RFL_XSUBJ_INPUT="inbn,rc",
                             RFL_XSUBJ_HEADS="fedper")
     assert main.KS == [5] and main.INPUTS == ["inbn", "rc"] and main.HEADS == ["fedper"]
-    assert calib.reference("rc", 2, "16") == "fed_spdnet_projavg_shared_rc_kalls_f2"
-    calib, main, *_ = xsubj("Liu2024")
-    assert calib.ARCHS == ["16", "12", "20", "8"] and calib.suffix("12") == "_a12"
-    assert main.PIPELINE[0][0].name == "xsubj_floors"           # no within-subject step
+    assert calib.reference("rc", 2) == "fed_spdnet_projavg_shared_rc_kalls_f2"
+    calib, main, *_ = xsubj("Liu2024")             # the dimension of the within-subject study
+    assert [type(s).__name__ for s in calib.arch_steps()] == ["Command", "tuple", "tuple"]
+    assert main.PIPELINE[0][1] == ("mi_spdnet_bn_calib", "sweep1")
     with pytest.raises(SystemExit, match="covers"):
         xsubj("Stieger2021")
 
@@ -862,27 +863,6 @@ def test_analysis_tables_figure_and_tests(fake_moabb, tmp_path, capsys):
     assert "\\input{tab_xsubj_N0}" in (out / "results.tex").read_text()
     clients = pd.read_csv(out / "clients.csv")
     assert set(clients.study) == {"xsubj"} and len(clients) == len(rec)
-
-
-def test_liu_chooses_the_bimap_dimension_per_fold(root, xsubj):
-    from rfl.experiments.pipeline import advance
-    from test_agg_study import _fake
-    calib, *_ = xsubj("Liu2024")
-    _fold_floors("Liu2024", calib.ARCHS)
-
-    def score(j):            # fold 0 prefers 12, the other folds 20
-        a = j.args[j.args.index("--hidden-dims") + 1]
-        return _score(j) + 0.2 * (a == ("12" if j.arm.endswith("_f0") else "20"))
-    for stage in ("sweep1", "sweep2"):
-        while (todo := advance("mi_xsubj_calib", stage, verbose=False)):
-            for j in todo:
-                _fake(j, score(j))
-    arms = {j.arm for j in G.plan_jobs("mi_xsubj_calib", "sweep1")}
-    assert "central_spdnet_bn_a12_f0" in arms and "fed_spdnet_projavg_shared_inbn_kalls_a8_f9" in arms
-    for k, want in ((0, "12"), (3, "20")):
-        for tag in ("bn", "inbn"):
-            args = calib.calibrated(k, tag)
-            assert args[args.index("--hidden-dims") + 1] == want
 
 
 def test_euclidean_alignment_whitens_each_subject_and_runs_with_eegnet(fake_moabb, tmp_path):
@@ -935,3 +915,21 @@ def test_pooled_reference_plans_pool_every_subject_with_statistics_per_subject(
     monkeypatch.delenv("RFL_DATASET")
     for mod in (bncal, bn, ebn):
         importlib.reload(mod)
+
+
+def test_chronological_calibration_takes_the_first_trials_of_each_class():
+    from rfl.data.data_utils import split_indices
+    X, y, meta = _fake_eeg()
+    X = np.arange(len(y))[:, None, None] * np.ones((1, 1, 1))
+    subj = meta.subject.to_numpy()
+    tr, va, te = split_indices(y, 0.1, 0.15, 3)
+    (t,) = L.split_targets(X, y, subj, tr, va, te, [1, 2, 3, 4],
+                           _cfg(calibration_order="chronological"))
+    own = np.flatnonzero(subj == 2)
+    for n in (2, 5, 10):
+        kept = set(t.X_pool[t.labeled[n], 0, 0].astype(int))
+        assert kept == {int(i) for c in range(4) for i in own[y[own] == c][:n]}
+    lab, scored = L.probe_split(y[own], 5, 0, "chronological")
+    assert all((y[own][lab] == c).sum() == 5 for c in range(4))
+    assert all(lab[y[own][lab] == c].max() < scored[y[own][scored] == c].min()
+               for c in range(4))

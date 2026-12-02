@@ -103,9 +103,13 @@ RULES: List[Rule] = [
      and _bn_layer(a),
      "only acts with --target-subjects, --target-ns and a batch norm (the statistics "
      "of a new client)"),
-    (("calibration_val_fraction", "calibration_order", "reduced_subjects"),
+    (("calibration_val_fraction", "reduced_subjects"),
      lambda a: a.train_trials_per_class is not None,
      "only acts with --train-trials-per-class"),
+    (("calibration_order",),
+     lambda a: a.train_trials_per_class is not None or bool(getattr(a, "target_subjects",
+                                                                    None)),
+     "only acts with --train-trials-per-class or --target-subjects"),
     (("fedbn",), _bn_layer,
      "needs a normalisation layer: --use-batch-norm (SPDNet) or "
      "--eegnet-norm-type batch (EEGNet)"),

@@ -15,14 +15,16 @@ cross_subject.py), shared by the SPDNet, EEGNet and TS+LR chains:
                  subject_validation). This score drives the schedule, early stopping,
                  the reported epoch or round, and the choice of every hyperparameter
     tuning       nested: every fold is calibrated and tuned on its own validation
-                 subjects (mi_xsubj_calib), the BiMap dimension included, so no choice of
-                 a fold depends on its targets
+                 subjects (mi_xsubj_calib), so no choice of a fold depends on its
+                 targets, except the BiMap dimension of the batch-norm study
     split        each subject split on its own (--split-mode subject), as a client-level
                  DP run needs
     floors       ReEig floors of each fold without its targets and validation subjects
     targets      after training, the reported model is adapted to each target for every
                  N of cross_subject.NS (evaluate_targets) and scored on all its trials
-                 outside the labeled ones of the largest N
+                 outside the labeled ones of the largest N. The labeled trials are the
+                 first N of each class in recording order (--calibration-order
+                 chronological)
 
 Arms of fold k (FedBN unless said otherwise):
 
@@ -69,7 +71,8 @@ The DAG holds three chains: SPDNet (mi_xsubj_calib, then this plan), EEGNet
 from rfl.experiments import cross_subject as xs
 from rfl.experiments.plans.mi_spdnet_bn_calib import BUDGET, EXTEND, FINAL_SEEDS, SETTINGS
 from rfl.experiments.plans.mi_xsubj_calib import (
-    DATASET, FOLDS, INPUTS, KS, LR, NS, POOLED, TRAINING, _env, calibrated, floors_step)
+    DATASET, FOLDS, INPUTS, KS, LR, NS, POOLED, TRAINING, _env, arch_steps, calibrated,
+    floors_step)
 from rfl.experiments.protocol import Protocol, Variant
 
 NAME = f"mi_{DATASET}_xsubj"
@@ -129,7 +132,7 @@ def study() -> Protocol:
 STAGES = {"sweep1": lambda: study().sweep(0),
           "final": lambda: xs.with_target_ns(study().final(), NS)}
 PIPELINE = [
-    [floors_step(), ("mi_xsubj_calib", "sweep1"),
+    [*arch_steps(), floors_step(), ("mi_xsubj_calib", "sweep1"),
      ("mi_xsubj_calib", "sweep2"), ("mi_xsubj", "sweep1"), ("mi_xsubj", "final")],
     [("mi_xsubj_eegnet_calib", "sweep1"), ("mi_xsubj_eegnet_calib", "sweep2"),
      ("mi_xsubj_eegnet", "sweep1"), ("mi_xsubj_eegnet", "final")],
