@@ -175,14 +175,13 @@ def prepare_centralized_data(
     # The subject of each test trial, in the order of split_data['test'] (trials in
     # index order): per-subject test accuracies (test_metrics.per_subject_acc).
     test_subjects = None
-    if split_type == 'random':
-        from rfl.data.data_utils import split_indices
-        subject_all = np.asarray(meta.reset_index(drop=True)['subject'])
-        test_idx = np.sort(split_indices(y, val_size, test_size, data_split_seed, strata)[2])
+    if split_type == 'random' or given is not None:
+        test_idx = np.sort((given or trial_split(dataset_name, y, subject_of, val_size,
+                                                 test_size, data_split_seed))[2])
         if config is not None and config.target_subjects:
-            test_idx = test_idx[~np.isin(subject_all[test_idx], list(config.target_subjects)
+            test_idx = test_idx[~np.isin(subject_of[test_idx], list(config.target_subjects)
                                          + list(config.val_subjects))]
-        test_subjects = subject_all[test_idx]
+        test_subjects = subject_of[test_idx]
         assert len(test_subjects) == len(split_data['test'][1])
 
     n_channels = X.shape[1]
