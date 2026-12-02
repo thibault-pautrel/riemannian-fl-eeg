@@ -9,7 +9,8 @@ off-diagonal entry onto both triangles. The model uses the library layer as it i
 The end-to-end check below replaces it by an autograd `Vech` to test the other
 layers, and `test_library_vech_backward` records the library behaviour (xfail).
 The backward of the library whitening (batch norm, `whitening` mode) prints its two
-gradients at every step: `test_library_whitening_backward_is_silent` records it (xfail).
+gradients at every step. `rfl.models.spdnet` silences this print:
+`test_library_whitening_backward_is_silent` checks it.
 """
 import pytest
 import torch
@@ -100,8 +101,6 @@ def test_library_vech_backward():
     torch.autograd.gradcheck(lambda A: S.Vech()(A + A.transpose(-1, -2)), (X,))
 
 
-@pytest.mark.xfail(strict=True, reason="yetanotherspdnet Whitening.backward prints its "
-                   "gradients (debug print in functions/spd_linalg.py, not patched here)")
 def test_library_whitening_backward_is_silent(capsys):
     from yetanotherspdnet.functions.spd_linalg import Whitening
     X = _spd(4, 3).requires_grad_(True)
