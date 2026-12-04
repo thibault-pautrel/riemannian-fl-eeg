@@ -1645,6 +1645,5 @@
   (744,45.3241)
 };
 \end{groupplot}
-\path (group c1r1.outer south) -- (group c2r1.outer south)
-  node[midway, anchor=north, yshift=-3pt] {\pgfplotslegendfromname{bnroundslegend}};
+\node[anchor=north, yshift=-3pt] at (current bounding box.south) {\pgfplotslegendfromname{bnroundslegend}};
 \end{tikzpicture}
