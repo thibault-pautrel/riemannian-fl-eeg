@@ -193,6 +193,18 @@ def prepare_centralized_data(
                                          + list(config.val_subjects))]
         test_subjects = subject_of[test_idx]
         assert len(test_subjects) == len(split_data['test'][1])
+    # The subject of each training trial (trials in index order), for the ReEig floors
+    # computed on the training covariances (--reeig-floors-from train).
+    train_subjects = None
+    if split_type == 'random' or given is not None:
+        if config is not None and (config.train_trials_per_class or config.target_subjects):
+            train_idx = np.sort(np.asarray(tr))
+        else:
+            train_idx = np.sort((given or trial_split(dataset_name, y, subject_of, val_size,
+                                                      test_size, data_split_seed))[0])
+        train_subjects = subject_of[train_idx]
+        if len(train_subjects) != len(split_data['train'][1]):
+            train_subjects = None
 
     n_channels = X.shape[1]
     n_timepoints = X.shape[2]
@@ -216,6 +228,7 @@ def prepare_centralized_data(
         'targets': targets,              # rfl/experiments/cross_subject.py, not written to disk
         'held': held,                    # validation subjects, idem
         'test_subjects': test_subjects,  # subject of each test trial, or None
+        'train_subjects': train_subjects,  # subject of each training trial, or None
     }
     
     print(f"\n{'='*70}")
@@ -331,6 +344,27 @@ def run_centralized_experiment(
         num_workers=config.num_workers, pin_memory=torch.cuda.is_available()
     )
     
+    floors_info = None
+    if (is_spdnet and config.spdnet_reeig_floors_from == 'train'
+            and not str(config.spdnet_epsilons).strip()):
+        # ReEig floors on the training covariances of this run (no validation or test
+        # trial): analyze_covariances.train_floors.
+        from rfl.experiments.analyze_covariances import input_bn_tag, train_floors
+        subs = info.get('train_subjects')
+        if subs is None:
+            subs = np.zeros(len(train_dataset), dtype=int)
+        q = config.spdnet_reeig_percentile
+        if config.spdnet_reeig_percentile_2 is not None:
+            q = [q, config.spdnet_reeig_percentile_2]
+        floors_info = train_floors(train_dataset.covs, subs, config.spdnet_hidden_dims,
+                                   bool(config.spdnet_use_batch_norm), q,
+                                   input_bn=input_bn_tag(config),
+                                   trace_normalize=bool(config.spdnet_trace_normalize))
+        config.spdnet_epsilons = floors_info['floors']
+        config.save(save_dir)
+        print(f"[SPDNet] ReEig floors from the training covariances "
+              f"({floors_info['n_matrices']} matrices): {floors_info['floors']}")
+
     if is_spdnet:
         spdnet_params = config.get_model_params()
         model = create_spdnet(
@@ -501,6 +535,7 @@ def run_centralized_experiment(
             'per_subject_acc': test_results.get('per_subject_acc'),
         },
         'target_metrics': target_metrics,
+        'reeig_floors': floors_info,
         'per_class_metrics': {
             'f1': test_results['per_class_f1'],
             'precision': test_results['per_class_precision'],
@@ -586,6 +621,9 @@ def _build_arg_parser():
     p.add_argument("--floors-file", default=None,
                    help="Floors file of --reeig-percentile (default "
                         "$RFL_RESULTS/reeig_floors/<dataset>.json).")
+    p.add_argument("--reeig-floors-from", default="file", choices=["file", "train"],
+                   help="Floors of --reeig-percentile: from the floors file, or "
+                        "computed on the training covariances of this run.")
     p.add_argument("--stiefel", default="projection",
                    choices=["projection", "trivialization"],
                    help="BiMap weights: optimiser step then polar projection, or the "
@@ -819,6 +857,7 @@ def config_from_args(args, src: str) -> ExperimentConfig:
         optimizer=args.optimizer, sgd_momentum=args.momentum, spdnet_stiefel=args.stiefel,
         spdnet_reeig_percentile=args.reeig_percentile,
         spdnet_reeig_percentile_2=args.reeig_percentile_2,
+        spdnet_reeig_floors_from=args.reeig_floors_from,
         selection_metric=args.selection_metric,
         lr_plateau_patience=args.lr_plateau_patience,
         lr_plateau_factor=args.lr_plateau_factor, lr_min=args.lr_min,

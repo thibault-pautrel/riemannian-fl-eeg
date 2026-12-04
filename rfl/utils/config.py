@@ -30,7 +30,11 @@ LATER_DEFAULTS = {**TARGET_DEFAULTS, "spdnet_reeig_percentile_2": None,
                   "dp_adaptive_clip": False, "dp_clip_quantile": 0.5, "dp_clip_lr": 0.1,
                   "dp_clip_budget": 0.2, "dp_sigma_bit": 0.0, "split_mode": "global",
                   "test_split_seed": None, "eegnet_euclidean_alignment": False,
-                  "spdnet_bn_recentre": False}
+                  "spdnet_bn_recentre": False, "spdnet_reeig_floors_from": "file",
+                  "fl_pooled": False, "fl_head_scope": None, "fl_bn_scope": None,
+                  "fl_fedrep_head_epochs": 0, "fl_sam_rho": 0.0,
+                  "fl_bn_eval_stats": "running", "fl_bn_eval_batch_size": 8,
+                  "fl_ditto_lambda": None, "fl_ditto_epochs": None}
 
 
 @dataclass
@@ -196,6 +200,14 @@ class ExperimentConfig:
     # Percentile of the floor of block 2 when it differs (--reeig-percentile-2): then
     # spdnet_reeig_percentile sets block 1 only.
     spdnet_reeig_percentile_2: Optional[float] = None
+    # Where the floors of --reeig-percentile come from:
+    #   'file'   the floors file of analyze_covariances (first subjects, all their trials)
+    #   'train'  the training covariances of the run itself, computed by the runner
+    #            after the split (analyze_covariances.train_floors): no trial outside the
+    #            training set, every training subject, the same rule (spectrum entering
+    #            each ReEig, random Stiefel BiMaps). spdnet_epsilons is then written by
+    #            the runner.
+    spdnet_reeig_floors_from: str = 'file'
 
     # ==================== Training ====================
     epochs: int = 300                   # centralised only (FL runs use fl_rounds)
@@ -385,7 +397,18 @@ class ExperimentConfig:
                                 self.spdnet_bn_momentum,
                                 self.spdnet_bn_norm_and_bias_mode,
                                 self.spdnet_bn_position)
-        if self.model_type.lower() == 'spdnet' and str(self.spdnet_hidden_dims).strip():
+        if self.spdnet_reeig_floors_from not in ('file', 'train'):
+            raise ValueError("spdnet_reeig_floors_from must be 'file' or 'train', got "
+                             f"{self.spdnet_reeig_floors_from!r}")
+        floors_later = (self.spdnet_reeig_floors_from == 'train'
+                        and not str(self.spdnet_epsilons).strip())
+        if self.spdnet_reeig_floors_from == 'train' and (
+                self.model_type.lower() != 'spdnet' or self.spdnet_reeig_percentile is None
+                or not str(self.spdnet_hidden_dims).strip()):
+            raise ValueError("spdnet_reeig_floors_from='train' needs SPDNet, "
+                             "spdnet_hidden_dims and spdnet_reeig_percentile")
+        if (self.model_type.lower() == 'spdnet' and str(self.spdnet_hidden_dims).strip()
+                and not floors_later):
             from rfl.models.spdnet import parse_float_list, parse_int_list, validate_epsilons
             dims = parse_int_list(self.spdnet_hidden_dims, [])
             eps = parse_float_list(self.spdnet_epsilons, [])

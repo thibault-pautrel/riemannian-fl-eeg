@@ -423,6 +423,93 @@ def floors_for(dataset: str, arch: str, batch_norm: bool, percentile,
     return ",".join(f"{x:g}" for x in floors)
 
 
+def _input_domains(tag: str, subjects: np.ndarray) -> np.ndarray:
+    """Group of each matrix for the input batch norm of `tag` (`input_tag`)."""
+    if tag == input_tag("subject"):
+        return subjects
+    if tag == input_tag("all"):
+        return np.zeros(len(subjects), dtype=int)
+    from rfl.federated.fl_config import create_client_subject_mapping
+    k = int(str(tag).rsplit("k", 1)[1])
+    client_of = {s: c for c, g in enumerate(
+        create_client_subject_mapping(sorted(np.unique(subjects).tolist()), k)) for s in g}
+    return np.array([client_of[s] for s in subjects.tolist()])
+
+
+def train_floors(covs: np.ndarray, subjects: np.ndarray, arch: str, batch_norm: bool,
+                 percentile, input_bn: Optional[str] = None, trace_normalize: bool = True,
+                 max_samples: int = 2000, seed: int = 0) -> Dict[str, Any]:
+    """ReEig floors of one run, calibrated on its own training covariances.
+
+    The rule of `write_floors` (spectrum entering each ReEig, random Stiefel BiMaps,
+    GAH whitening behind a batch norm), on the training matrices of the run only:
+    every training subject, at most `max_samples` matrices shared equally between them
+    (random subsample of seed `seed`, as `load_covariances`). No trial of the
+    validation or test sets, and no subject outside the training set, is used.
+
+    Args:
+        covs: (N, C, C) training covariances (before trace normalisation).
+        subjects: (N,) subject of each matrix.
+        arch: block dimensions, "16" or "32,16".
+        batch_norm: the model has an SPD batch norm after each ReEig.
+        percentile: one percentile, or one per block.
+        input_bn: tag of the input batch norm (`input_tag`), None without one.
+
+    Returns:
+        {"floors": "e1,e2,...", "exact", "clamped", "n_matrices", "subjects"}.
+    """
+    covs = np.asarray(covs, dtype=np.float64)
+    subjects = np.asarray(subjects)
+    subs = sorted(np.unique(subjects).tolist())
+    if max_samples and len(covs) > max_samples:
+        rng = np.random.RandomState(seed)
+        per = max(1, max_samples // len(subs))
+        keep = np.concatenate([
+            (lambda idx: rng.choice(idx, min(len(idx), per), replace=False))(
+                np.flatnonzero(subjects == s)) for s in subs])
+        keep.sort()
+        covs, subjects = covs[keep], subjects[keep]
+    dims = [int(x) for x in str(arch).split(",")]
+    if input_bn:
+        z = input_whitened(covs, _input_domains(input_bn, subjects), trace_normalize)
+        r = architecture_floors(z, dims, percentile, True, trace_normalize=False)
+    else:
+        r = architecture_floors(covs, dims, percentile, batch_norm,
+                                trace_normalize=trace_normalize)
+    return {"floors": ",".join(f"{x:g}" for x in r["floors"]), "exact": r["exact"],
+            "clamped": r["clamped"], "n_matrices": int(len(covs)), "subjects": len(subs)}
+
+
+def input_bn_tag(config) -> Optional[str]:
+    """Tag of the input batch norm of a run (`input_tag`), from the domain whose
+    statistics it keeps: the subject, a client of K subjects, or all the data (the
+    centralised runner, IID clients, a pooled run with one batch norm). None without
+    an input batch norm."""
+    if not getattr(config, "spdnet_input_batch_norm", False):
+        return None
+    if not hasattr(config, "fl_rounds") or config.fl_client_partition == "iid":
+        return input_tag("all")
+    from rfl.federated.domains import personal_levels
+    level = personal_levels(config)["bn_stats"]
+    k = int(config.fl_subjects_per_client)
+    if level == "subject":
+        return input_tag("subject")
+    if config.fl_pooled and level is None:
+        return input_tag("all")
+    return input_tag("subject") if k == 1 else input_tag(k)
+
+
+def dataset_covariances(datasets) -> np.ndarray:
+    """The covariances held by covariance datasets (rfl/data/datasets.py), ConcatDataset
+    included, in order."""
+    out = []
+    for ds in datasets:
+        parts = getattr(ds, "datasets", None)
+        out.append(dataset_covariances(parts) if parts is not None
+                   else np.asarray(ds.covs, dtype=np.float64))
+    return np.concatenate(out) if out else np.empty((0, 0, 0))
+
+
 def recommend_epsilon2(post_eigs: np.ndarray, eps1: float, percentile: float) -> float:
     """Second ReEig floor: a percentile of the eigenvalues strictly above eps_1.
 
