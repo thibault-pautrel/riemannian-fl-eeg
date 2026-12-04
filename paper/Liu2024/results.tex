@@ -1,0 +1,42 @@
+\documentclass[a4paper]{article}
+\usepackage[margin=1.5cm]{geometry}
+\usepackage{booktabs,graphicx,pgfplots}
+\usepgfplotslibrary{groupplots}
+\pgfplotsset{compat=1.16}
+\title{Results on Liu2024}
+\date{\today}
+\begin{document}
+\maketitle
+\section{Batch norm}
+\begin{table}[htbp]\centering
+\caption{Batch-norm study: client mean test accuracy (\%), mean $\pm$ std over the seeds, the number of seeds in brackets when runs diverged (left out). Best mean of each row and network in bold. The centralised row is the accuracy on the pooled test trials.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_bn}}
+\end{table}
+\begin{table}[htbp]\centering
+\caption{Batch-norm study, subject clients: paired comparisons over the subjects (accuracy of a subject averaged over its seeds). $\Delta$: mean difference, with its Student 95\,\% interval; win: share of subjects improved; Wilcoxon signed-rank test, Holm within each network.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_bn_tests}}
+\end{table}
+\begin{table}[htbp]\centering
+\caption{Batch-norm study, SPDNet, subject clients: test accuracy of each subject (\%). Best mean of each row in bold.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_bn_clients_spdnet}}
+\end{table}
+\begin{table}[htbp]\centering
+\caption{Batch-norm study, EEGNet, subject clients: test accuracy of each subject (\%). Best mean of each row in bold.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_bn_clients_eegnet}}
+\end{table}
+\begin{figure}[htbp]\centering
+\input{fig_bn_rounds}
+\caption{Batch-norm study, subject clients, federated arms: client mean test accuracy against the communication round, mean over the seeds. A seed that stopped keeps its last value.}
+\end{figure}
+\clearpage
+\section{Data quantity}
+\begin{table}[htbp]\centering
+\caption{Data quantity (every subject has $N$ trials per class): client mean test accuracy (\%). IID clients hold the same trials, dealt at random. Best mean of each column and block in bold.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_datasize}}
+\end{table}
+\begin{figure}[htbp]\centering
+\input{fig_datasize}
+\caption{Data quantity: client mean test accuracy against $N$, mean and standard error over the seeds. IID clients hold the same trials, dealt at random.}
+\end{figure}
+\clearpage
+\end{document}
