@@ -492,6 +492,8 @@ def test_personalisation_plans_build_valid_commands(k, monkeypatch, tmp_path):
         "--bn-momentum", "0.1"))
     monkeypatch.setattr(ebn, "calibrated", lambda: (
         "--eegnet-norm-type", "batch", "--bn-momentum", "0.1"))
+    import rfl.experiments.analyze_covariances as ac
+    monkeypatch.setattr(ac, "floors_for", lambda *a, **k: "0.01")   # the study's file
     for name in ("mi_pers", "mi_pers_eegnet", "mi_pers_classical"):
         sys.modules.pop(f"rfl.experiments.plans.{name}", None)
     spd = importlib.import_module("rfl.experiments.plans.mi_pers")
@@ -503,7 +505,12 @@ def test_personalisation_plans_build_valid_commands(k, monkeypatch, tmp_path):
         arms = {j.arm for j in jobs}
         assert any(a.endswith("_ditto") for a in arms)
         assert any(a.endswith("_pooled_hsubj_bnsubj") for a in arms)
-        assert (any(a.endswith("_pooled_hclient") for a in arms)) == (k == "2")
+        assert (any(a.endswith("_pooled_hclient_bnclient") for a in arms)) == (k == "2")
+        # The batch-norm study's arms are not run again with one subject per client,
+        # and the floors are those of the study's file.
+        assert not any(a.startswith("central") for a in arms)
+        assert any(a.endswith("_bn") for a in arms) == (k == "2")
+        assert not any("--reeig-floors-from" in j.runner_args() for j in jobs)
         for arm in arms:
             j = next(j for j in jobs if j.arm == arm)
             argv = j.runner_args() + ["--save-dir", str(tmp_path / "x")]

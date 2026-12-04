@@ -18,7 +18,7 @@ def study() -> Protocol:
         models=("eegnet",),
         aggregations={"eegnet": ("fedavg",)},
         model_args={"eegnet": TRAINING},
-        kinds=("central", "fed_shared", "fed_fedper", "fed_local"),
+        kinds=("fed_shared", "fed_fedper", "fed_local"),
         common_args=("--subjects-per-client", str(K)),
         variants=variants(calibrated()),
         space={"nodp": {"lr": LR, "batch_size": SETTINGS["batches"], "horizon": BUDGET},
