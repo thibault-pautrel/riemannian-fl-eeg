@@ -99,6 +99,8 @@ RULES: List[Rule] = [
      "client)"),
     (("reeig_floors_from",), lambda a: a.reeig_percentile is not None,
      "only acts with --reeig-percentile"),
+    (("floors_file",), lambda a: getattr(a, "reeig_floors_from", "file") == "file",
+     "is not read with --reeig-floors-from train"),
     (("bn_eval_batch_size",), lambda a: getattr(a, "bn_eval_stats", "running") == "batch",
      "only acts with --bn-eval-stats batch (or --fedbs)"),
     (("ditto_epochs",), lambda a: getattr(a, "ditto_lambda", None) is not None,

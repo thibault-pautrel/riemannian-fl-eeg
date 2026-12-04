@@ -405,6 +405,8 @@ def run_federated_experiment(
             "client_val_samples": [len(c.val_loader.dataset) for c in clients],
             "train_trials_per_class": config.train_trials_per_class,
             "reduced_clients": [c.client_id for c in clients if c.reduced],
+            "reduced_subjects": sorted({s for c in clients
+                                        for s in getattr(c, "reduced_subjects", [])}),
             "target_subjects": list(config.target_subjects),
             "target_role": config.target_role,
         },
@@ -893,14 +895,6 @@ def apply_defaults(args, src: str):
                         if args.model == "spdnet" else 1e-4)
     if args.lr_min is None:
         args.lr_min = args.learning_rate / 100.0
-    if getattr(args, "fedbs", False):
-        # FedBS: SAM of radius 0.1 and batch statistics at evaluation, with FedBN.
-        if not args.sam_rho:
-            args.sam_rho = 0.1
-        args.bn_eval_stats = "batch"
-        if not args.fedbn:
-            raise SystemExit("--fedbs keeps the batch norms on the clients: drop "
-                             "--no-fedbn")
     return args
 
 
@@ -1018,7 +1012,19 @@ def prepare_args(argv=None):
         from rfl.data.registry import get_subjects
         args.subjects = get_subjects(args.dataset)
     from rfl.experiments.cli_checks import explicit_dests, inert_option_errors
-    errors = inert_option_errors(p, args, explicit_dests(p, argv))
+    given = explicit_dests(p, argv)
+    if args.fedbs:
+        # FedBS: FedBN, SAM of radius 0.1 and batch statistics at evaluation.
+        clash = [f for d, f in (("sam_rho", "--sam-rho"),
+                                ("bn_eval_stats", "--bn-eval-stats")) if d in given]
+        if clash:
+            p.error("--fedbs sets --sam-rho 0.1 and --bn-eval-stats batch: drop "
+                    + ", ".join(clash))
+        if not args.fedbn or args.bn_scope == "shared":
+            p.error("--fedbs keeps the batch norms on the clients (FedBN): drop "
+                    "--no-fedbn or --bn-scope shared")
+        args.sam_rho, args.bn_eval_stats = 0.1, "batch"
+    errors = inert_option_errors(p, args, given)
     if errors:
         p.error("options without effect in this run:\n  " + "\n  ".join(errors))
     src = "synthetic" if is_syn else args.dataset

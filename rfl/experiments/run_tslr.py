@@ -233,6 +233,8 @@ def _parse(argv=None):
         p.error("--mode xsubj needs a real dataset (--dataset)")
     if args.classifier == "mdm" and args.mode != "local":
         p.error("--classifier mdm is a local baseline: use --mode local")
+    if args.classifier == "mdm" and "C_grid" in explicit_dests(p, argv):
+        p.error("--C-grid has no effect with --classifier mdm")
     return p, args, C_grid
 
 

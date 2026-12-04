@@ -23,12 +23,19 @@ Metrics
     with more test trials weighs more. ``client_mean_acc`` weighs every client (every
     subject, with one subject per client) equally, and ``client_min_acc`` is the worst
     client.
+    ``subject_mean_acc``, ``subject_min_acc``: mean and minimum over the subjects of
+    their own test accuracy, whatever the clients hold (federated runs of one or
+    several subjects per client, pooled runs, centralised runs that recorded it). The
+    estimand to compare arms with different clients (``--pooled``, K > 1). A
+    centralised run's ``client_mean_acc`` is its ``subject_mean_acc``.
     ``refit_test_acc``, ``refit_test_f1``: test metrics after the head re-fit (NaN
     without re-fit).
     ``reduced_val_acc``, ``reduced_test_acc``, ``reduced_refit_test_acc``: mean over the
     reduced clients (rfl/data/reduction.py) of their own accuracies; every client when
     none is reduced (federated runs). With ``--reduced-subjects K`` these are the
-    clients with little data. ``n_per_class`` (calibration trials per class, NaN: all)
+    clients with little data. When clients hold several subjects (and the run recorded
+    ``fl_info.reduced_subjects``), ``reduced_test_acc`` is the mean over the reduced
+    subjects themselves. ``n_per_class`` (calibration trials per class, NaN: all)
     and ``reduced_subjects`` (0: all reduced) identify the data quantity.
 DP (private federated runs only)
     ``C``, ``sigma``, ``mu0``, ``realized_eps``.
@@ -79,8 +86,8 @@ ID_COLUMNS = ["kind", "dataset", "model", "arch", "aggregation", "scope", "clien
 HP_COLUMNS = ("lr", "batch_size", "horizon", "hidden_dim", "clip_C", "weight_decay",
               "local_epochs")
 METRIC_COLUMNS = ["test_acc", "test_f1", "last_test_acc", "val_acc", "val_loss",
-                  "client_mean_acc", "client_min_acc",
-                  "refit_test_acc", "refit_test_f1",
+                  "client_mean_acc", "client_min_acc", "subject_mean_acc",
+                  "subject_min_acc", "refit_test_acc", "refit_test_f1",
                   "reduced_val_acc", "reduced_test_acc", "reduced_refit_test_acc",
                   "C", "sigma", "mu0", "realized_eps", "agg_ms", "n_steps", "sel_round"]
 
@@ -99,10 +106,19 @@ def arch_name(cfg: Dict[str, Any]) -> str:
     model = str(cfg.get("model_type", "?")).lower()
     shared = "" if cfg.get("fl_fedbn", True) else "shared"
     bn_scope = cfg.get("fl_bn_scope")
-    if bn_scope == "subject":
-        shared = "subj"                      # one batch norm per subject
-    elif cfg.get("fl_pooled") and bn_scope == "client":
-        shared = "group"                     # one per group of the pooled client
+    k = int(cfg.get("fl_subjects_per_client") or 1)
+    if cfg.get("fl_pooled"):
+        # The label of the federated counterpart: one batch norm for all ('shared', as
+        # --no-fedbn), one per group of K subjects ('', as FedBN with clients of K),
+        # one per subject ('' when K = 1, as FedBN; 'subj' for K > 1, as
+        # --bn-scope subject). Statistics only per subject: 'stats'.
+        bn = bn_scope or "shared"
+        shared = ("subj" if bn == "subject" and k > 1
+                  else "" if bn in ("client", "subject") else "shared")
+        if cfg.get("fl_bn_per_subject") and bn != "subject":
+            shared += "stats"
+    elif bn_scope == "subject":
+        shared = "subj"                      # one batch norm per subject of a client
     if model == "spdnet":
         name = "spdnet"
         if str(cfg.get("spdnet_hidden_dims") or "").strip():
@@ -132,7 +148,7 @@ def scope_name(cfg: Dict[str, Any]) -> str:
         name = "central" + {"shared": "", "client": "_hclient",
                             "subject": "_hsubject"}[head]
     elif cfg.get("fl_local_only"):
-        name = "local"
+        name = "local" + ("_hsubject" if head == "subject" else "")
     elif cfg.get("fl_ditto_lambda") is not None:
         name = "ditto"
     elif cfg.get("fl_local_fc"):
@@ -153,6 +169,29 @@ def scope_name(cfg: Dict[str, Any]) -> str:
     return name
 
 
+def subject_accs(res: Dict[str, Any]) -> Dict[int, float]:
+    """subject -> test accuracy of a run: final_metrics.per_subject_test_acc (clients
+    of several subjects), the clients of one subject, or test_metrics.per_subject_acc
+    (centralised runs)."""
+    def key(s):
+        try:
+            return int(s)
+        except (TypeError, ValueError):
+            return str(s)                  # synthetic clients
+
+    if "test_metrics" in res and "final_metrics" not in res:
+        per = (res.get("test_metrics") or {}).get("per_subject_acc") or {}
+        return {key(k): float(v) for k, v in per.items() if v is not None}
+    final = res.get("final_metrics") or {}
+    out = {key(k): float(v) for k, v in (final.get("per_subject_test_acc") or {}).items()
+           if v is not None}
+    subjects = (res.get("fl_info") or {}).get("client_subjects") or []
+    for i, a in enumerate(final.get("per_client_test_acc") or []):
+        if a is not None and i < len(subjects) and len(subjects[i]) == 1:
+            out[key(subjects[i][0])] = float(a)
+    return out
+
+
 def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
     cfg = r.get("config") or {}
     final = r.get("final_metrics") or {}
@@ -170,6 +209,14 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
     def on_reduced(values) -> float:
         v = [values[i] for i in red if values and i < len(values) and values[i] is not None]
         return _num(np.mean(v)) if v else math.nan
+
+    sacc = subject_accs(r)
+    reduced_test = on_reduced(final.get("per_client_test_acc"))
+    if ("reduced_subjects" in info and sacc
+            and any(len(c) > 1 for c in info.get("client_subjects") or [])):
+        # Clients of several subjects: the reduced subjects themselves.
+        rs = [sacc[s] for s in (info["reduced_subjects"] or sacc) if s in sacc]
+        reduced_test = _num(np.mean(rs)) if rs else math.nan
 
     row = {
         "kind": "federated",
@@ -199,10 +246,12 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
         "client_mean_acc": (_num(np.mean(list(subj.values()))) if subj and len(per) == 1
                             else _num(np.mean(per)) if per else math.nan),
         "client_min_acc": _num(np.min(per)) if per else math.nan,
+        "subject_mean_acc": _num(np.mean(list(sacc.values()))) if sacc else math.nan,
+        "subject_min_acc": _num(np.min(list(sacc.values()))) if sacc else math.nan,
         "refit_test_acc": _num(pers.get("personalized_test_acc")),
         "refit_test_f1": _num(pers.get("personalized_test_f1")),
         "reduced_val_acc": on_reduced(final.get("per_client_val_acc")),
-        "reduced_test_acc": on_reduced(final.get("per_client_test_acc")),
+        "reduced_test_acc": reduced_test,
         "reduced_refit_test_acc": on_reduced(pers.get("personalized_per_client_test_acc")),
         "C": _num(dp.get("C")),
         "sigma": _num(dp.get("sigma")),
@@ -223,6 +272,8 @@ def _centralized_row(r: Dict[str, Any]) -> Dict[str, Any]:
     test = r.get("test_metrics") or {}
     last_rule = tr.get("report_rule") == "last"
     hist = tr.get("test_acc_history") or []
+    sacc = subject_accs(r)
+    smean = _num(np.mean(list(sacc.values()))) if sacc else math.nan
     return {
         "kind": "centralized",
         "aggregation": None,
@@ -238,6 +289,9 @@ def _centralized_row(r: Dict[str, Any]) -> Dict[str, Any]:
         "val_acc": _num(tr.get("final_val_acc") if last_rule else tr.get("best_val_acc")),
         "val_loss": _num(tr.get("final_val_loss") if last_rule
                          else tr.get("best_val_loss")),
+        "client_mean_acc": smean,
+        "subject_mean_acc": smean,
+        "subject_min_acc": _num(np.min(list(sacc.values()))) if sacc else math.nan,
         "n_steps": tr.get("final_epoch"),
     }
 
@@ -388,8 +442,9 @@ def subject_rows(df: pd.DataFrame) -> pd.DataFrame:
         final = res.get("final_metrics") or {}
         acc = final.get("per_client_test_acc") or []
         # Clients of several subjects: the accuracy of each subject, when recorded.
+        red_subs = info.get("reduced_subjects")
         rows += [{**ident, "subject": int(s), "acc": a, "refit_acc": None,
-                  "reduced": True}
+                  "reduced": (int(s) in red_subs) if red_subs else True}
                  for s, a in (final.get("per_subject_test_acc") or {}).items()
                  if a is not None]
         refit = ((res.get("personalized_metrics") or {})

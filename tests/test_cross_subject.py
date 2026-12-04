@@ -512,14 +512,15 @@ def test_per_subject_client_uses_the_statistics_of_each_subject():
                 seen.update((s, float(v)) for v in x.reshape(len(x), -1)[:, 0])
         assert max(seen.values()) == 1
         assert sum(seen.values()) == sum(len(d['train']) for d in c6._subject_data.values())
-    # Five subjects, B = 32 (sub-batches of 8, 4 subjects per step): the steps of a pass
-    # are balanced (3 and 2 subjects), none of a single subject.
+    # Five subjects, B = 32 (sub-batches of 8, D = 4 subjects per step): a pass of the
+    # five is round(5 / 4) = 1 step of 40 trials, close to B (ceil would give steps of 3
+    # and 2 subjects, 24 and 16 trials).
     c6.config.batch_size = 32
     c6._subject_data.pop(6)
     sizes = [len(st) for st in c6.train_steps()]
     n = [len(d['train']) for d in c6._subject_data.values()]
     runs = sum(max(1, m // 8 + (m % 8 >= 8)) for m in n)       # short last runs merged
-    assert set(sizes) <= {2, 3} and sum(sizes) == runs
+    assert sizes[0] == 5 and sum(sizes) == runs
     c.train_local(2, torch.nn.CrossEntropyLoss(), 0.05)
     m1 = c._subject_buffers[1]["batch_norm_in.running_mean"].clone()
     m2 = c._subject_buffers[2]["batch_norm_in.running_mean"]

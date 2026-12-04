@@ -41,25 +41,41 @@ its subject only, and Adam leaves a copy absent from a step as it is.
   swapped in with its batch norm.
 
 Evaluation routes each trial through the copies of its subject. `client_states.pt`
-saves the copies under `@subject/<s>/<key>`.
+saves the copies under `@subject/<s>/<key>` (its `heads` entry holds only the copy in
+the module). A copy without training trials (a head) or with fewer than two (a batch
+norm per subject) keeps its initial values and its trials are still evaluated: the
+client logs a warning.
 
 `--pooled` trains the centralised counterpart in the same runner: one client of every
 subject, an optimiser that keeps its state across rounds (a round is then an epoch),
-and an aggregation that returns the model exactly. The groups of `--subjects-per-client`
+no broadcast (the client's model is the global model, and a parametrized BiMap keeps
+its chart, as in the centralised runner) and an aggregation that returns the model
+exactly. With one head and one batch norm, a pooled run gives the histories of
+`run_centralized_experiment` exactly. The groups of `--subjects-per-client`
 consecutive subjects (the clients of the federated arm) stay as groups: scope `client`
 is one copy per group (`@group/<g>/<key>`), scope `subject` one per subject. The
-defaults give the centralised model (one head, one batch norm). The arms
+defaults give the centralised model (one head, one batch norm). FedBN is on by default
+in the federated arms, so with a batch norm the counterparts are
 
 | Federated arm | Capacity-matched centralised arm |
 |---|---|
-| `--local-fc` (k = 1) | `--pooled --head-scope subject` |
-| `--local-fc` with FedBN (k = 1) | `--pooled --head-scope subject --bn-scope subject` |
-| `--subjects-per-client K --local-fc` | `--pooled --subjects-per-client K --head-scope client` |
-| `--subjects-per-client K --head-scope subject` | `--pooled --head-scope subject` |
+| `--local-fc` (K = 1, FedBN: a batch norm per subject) | `--pooled --head-scope subject --bn-scope subject` |
+| `--local-fc --no-fedbn` (K = 1) | `--pooled --head-scope subject` |
+| `--subjects-per-client K --local-fc` | `--pooled --subjects-per-client K --head-scope client --bn-scope client` |
+| `--subjects-per-client K --head-scope subject` | `--pooled --subjects-per-client K --head-scope subject --bn-scope client` |
+| `--subjects-per-client K --head-scope subject --bn-scope subject` | `--pooled --head-scope subject --bn-scope subject` |
 
-differ only by federation. The result tables name them `central`, `central_hsubject`,
-`central_hclient` (scope), with `subj` or `group` in `arch` for a batch norm per
-subject or per group.
+Without a batch norm, drop the `--bn-scope` options. The pairs differ by federation
+and, with a batch norm below the pooled client, by its batches: a pooled batch norm per
+subject or per group normalises sub-batches of about max(8, B / s) trials of one unit
+(s units), where the federated client normalises its batches of B trials. The result
+tables name the pooled arms `central`, `central_hsubject`, `central_hclient` (scope).
+In `arch`, a pooled run takes the label of its federated counterpart ('' for a batch
+norm per group, or per subject with K = 1; `subj` per subject with K > 1; `shared` for
+one batch norm), so that the pairs share a group. Compare them with
+`subject_mean_acc` (every subject weighs the same, whatever the clients hold).
+`global_model_final.pt` of a pooled run keeps the initial personal parts: they are in
+`client_states.pt`.
 
 ### Other personalised baselines
 
@@ -67,28 +83,37 @@ subject or per group.
   personal head trained alone for `--fedrep-head-epochs` epochs (10 in the paper), then
   the trunk alone for `--local-epochs` epochs. The evaluation uses the aggregated trunk
   and the head of the same round, as FedPer. Works with a head per client or per
-  subject. The code of the paper also trains the heads alone in its last round before
-  the final evaluation: with one head per client, `--head-refit-epochs 10
-  --head-refit-selection fixed` does the same on the reported model.
+  subject. During the trunk epochs the head is frozen exactly, as in Algorithm 1 of the
+  paper (its code keeps moving it a little through momentum and weight decay). The
+  paper reports the mean over its last ten rounds, which leaves out the head-only last
+  round of its code: no re-fit is needed to match it.
 - FedAvg + fine-tuning: the shared head re-fitted by each client after training
   (`--head-refit-epochs`, below). With `--local-head-mode frozen`, a head pinned during
   the rounds then fitted: FedBABU (Oh et al., ICLR 2022).
 - Ditto (Li et al., ICML 2021, Algorithm 1): each round, each client first trains its
   personal model v for `--ditto-epochs` (default `--local-epochs`) on its loss plus
   lambda / 2 ||v - w||^2, w the global model it received (the keys the server
-  aggregates), then trains the global model as usual. The personal models, with their
-  own optimiser and batch norm, are evaluated and reported. The paper uses SGD: with
+  aggregates), then trains the global model as usual. The proximal term compares the
+  weights themselves (W of a BiMap under `--stiefel trivialization`, whose chart differs
+  between the two models). The personal models, with their own optimiser and batch
+  norm, are evaluated and reported. The paper uses SGD: with
   Adam, lambda is a weight of the loss whose pull is bounded by the step size.
 - FedBS (Jia et al., IEEE TNSRE 2024; code of the paper): batch norms kept on each client
   (FedBN), local steps with SAM of radius 0.1 (the gradient taken at
   w + rho g / ||g||, g over every parameter with a gradient, the step from w), and
   batch norms that normalise each evaluation batch with its own statistics (8 trials of
-  one client, a last batch of one trial joined to the one before). The second forward
-  of SAM leaves the running statistics as the first one left them. The paper evaluates
-  a held-out subject (leave one subject out): here FedBS runs in the within-subject
-  protocol of the other arms, with their optimiser, participation and local epochs
-  (the paper: SGD with momentum 0.9 and weight decay 1e-4, half the clients per round,
-  2 local epochs, uniform client weights in its code).
+  one client, or of one subject with a batch norm per subject, in a fixed shuffled
+  order as the code of the paper shuffles its test batches, a last batch of one trial
+  joined to the one before). An SPD batch norm given a single matrix (a subject with
+  one test trial) falls back on its running mean. The second forward of SAM leaves the
+  running statistics, and the step counters of the SPD batch norms, as the first one
+  left them. The paper evaluates a held-out subject (leave one subject out): here
+  FedBS runs in the within-subject protocol of the other arms, with their optimiser,
+  participation and local epochs (the paper: SGD with momentum 0.9 and weight decay
+  1e-4, half the clients per round, 2 local epochs, uniform client weights in its
+  code), and without the Euclidean alignment its scripts apply to every method.
+  `--fedbs` refuses `--sam-rho`, `--bn-eval-stats`, `--no-fedbn` and
+  `--bn-scope shared`.
 - Classical baselines per subject: `run_tslr --mode local` (tangent space at the
   subject's mean, which re-centres it, then logistic regression) and
   `run_tslr --mode local --classifier mdm` (minimum distance to the Riemannian class

@@ -9,9 +9,9 @@ and splits), on one dataset (RFL_DATASET):
     fed_..._shared_pooled_bnsubj             centralised, one batch norm per subject
     fed_..._shared_pooled_hsubj_bnsubj       centralised, both: capacity-matched to FedPer
                                              with FedBN
-    fed_..._shared_bn                        shared head, FedBN
-    fed_..._shared_ft                        the same, then each client re-fits its head
-                                             (FedAvg + fine-tuning)
+    fed_..._shared_ft                        shared head, FedBN (test_acc), then each
+                                             client re-fits its head (refit_test_acc:
+                                             FedAvg + fine-tuning)
     fed_..._shared_fedbs                     FedBS (Jia et al., IEEE TNSRE 2024): SAM
                                              (rho 0.1), batch statistics at evaluation
     fed_..._shared_ditto                     Ditto (Li et al., ICML 2021), lambda tuned
@@ -30,7 +30,10 @@ arms of the scope question (per client or per subject):
     fed_..._fedper_hsubj      a head per subject of each client
     fed_..._{shared,fedper}_bnsubj   a batch norm per subject of each client
     fed_..._shared_pooled_hclient    centralised, one head per client (group of K)
-    fed_..._shared_pooled_hclient_bnclient   and one batch norm per client
+    fed_..._shared_pooled_hclient_bnclient   and one batch norm per client: matched to
+                                             FedPer with FedBN
+    fed_..._shared_pooled_hsubj_bnclient     a head per subject, a batch norm per
+                                             client: matched to fedper_hsubj
 
 ReEig floors. FLOORS_FROM_TRAIN computes the floors of each run on its own training
 covariances (--reeig-floors-from train), at the percentile calibrated by
@@ -44,9 +47,13 @@ mi_spdnet_bn_calib: no validation or test trial reaches the architecture.
     bash condor/submit_dag.sh mi_pers --memory 12GB
     python -m rfl.analysis.report $RFL_RESULTS/mi_BNCI2014_001_pers/final \\
         $RFL_RESULTS/mi_BNCI2014_001_pers_classical/final --by model scope arch \\
-        --metric client_mean_acc
+        --metric subject_mean_acc
     python -m rfl.analysis.stats $RFL_RESULTS/mi_BNCI2014_001_pers/final \\
-        --factor scope --baseline fedper --by model arch
+        --factor scope --baseline fedper --by model arch --metric subject_mean_acc
+
+subject_mean_acc weighs every subject the same in every arm (pooled or not, K = 1 or
+not). The capacity-matched pairs share their arch label: with K = 1, FedBN is one batch
+norm per subject, as the pooled arm with --bn-scope subject.
 """
 
 import os
@@ -72,7 +79,9 @@ def variants(bn) -> dict:
     """The variants of the study for the arguments `bn` of the calibrated model."""
     shared, fedper = ("fed_shared",), ("fed_fedper",)
     v = {
-        "bn": Variant(args=bn),
+        # The shared arm carries the re-fit: one run gives FedAvg (test_acc) and
+        # FedAvg + fine-tuning (refit_test_acc).
+        "bn": Variant(args=bn, kinds=("central", "fed_fedper", "fed_local")),
         "ft": Variant(args=bn + DEFAULT_REFIT, kinds=shared),
         "fedbs": Variant(args=bn + ("--fedbs",), kinds=shared),
         "ditto": Variant(args=bn, kinds=shared, space={"--ditto-lambda": DITTO_LAMBDA}),
@@ -88,6 +97,8 @@ def variants(bn) -> dict:
             "pooled_hclient": Variant(args=bn + POOLED + HCLIENT, kinds=shared),
             "pooled_hclient_bnclient": Variant(args=bn + POOLED + HCLIENT + BNCLIENT,
                                                kinds=shared),
+            "pooled_hsubj_bnclient": Variant(args=bn + POOLED + HSUBJ + BNCLIENT,
+                                             kinds=shared),
         })
     return v
 

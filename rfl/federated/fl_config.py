@@ -636,7 +636,7 @@ class FLConfig(ExperimentConfig):
             raise ValueError("fl_local_only trains every client at every round: client "
                              "sampling would count rounds without training in each "
                              "client's stopping rule. Use fl_client_fraction=1.")
-        if self.fl_local_only and self.fl_local_fc:
+        if self.fl_local_only and self.fl_local_fc and self.fl_head_scope is None:
             raise ValueError("fl_local_only already keeps every parameter local. Use "
                              "either --local-only or --local-fc, not both.")
         if self.fl_local_head_mode == 'frozen' and not self.fl_local_fc:
@@ -683,7 +683,7 @@ class FLConfig(ExperimentConfig):
             name = 'central' + {'shared': '', 'client': '_hclient',
                                 'subject': '_hsubject'}[hs]
         elif self.fl_local_only:
-            name = 'local'
+            name = 'local' + ('_hsubject' if hs == 'subject' else '')
         elif self.fl_ditto_lambda is not None:
             name = 'ditto'
         elif self.fl_local_fc:

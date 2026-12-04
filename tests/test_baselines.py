@@ -44,7 +44,8 @@ def _client(n_subjects=2, groups=None, **cfg):
     c.prepare_data_from_splits(X[tr], y[tr], X[va], y[va], X[te], y[te], verbose=False,
                                subject_of=(subj[tr], subj[va], subj[te]))
     c.set_model(create_spdnet(n_classes=4, n_channels=N_CH, hidden_dim=4, seed=0,
-                              use_batch_norm=config.spdnet_use_batch_norm))
+                              use_batch_norm=config.spdnet_use_batch_norm,
+                              stiefel=config.spdnet_stiefel))
     return c
 
 
@@ -392,6 +393,7 @@ def test_ditto_personal_model_moves_towards_the_global_one():
     def gap(lam):
         cfg = FLConfig(batch_size=16, device="cpu", optimizer="sgd", learning_rate=0.05,
                        lr_schedule="none", fl_ditto_lambda=lam)
+        torch.manual_seed(0)
         model = create_spdnet(n_classes=4, n_channels=N_CH, hidden_dim=4, seed=0)
         clients = []
         for s in (1, 2):
@@ -517,3 +519,152 @@ def test_personalisation_plans_build_valid_commands(k, monkeypatch, tmp_path):
         importlib.reload(mod)
     for name in ("mi_pers", "mi_pers_eegnet", "mi_pers_classical"):
         sys.modules.pop(f"rfl.experiments.plans.{name}", None)
+
+
+# --------------------------------------------------- fixes of the review (Dec 2026)
+def test_ditto_prox_compares_the_weights_under_trivialization():
+    """The received model and the personal one have different charts: the proximal
+    term must use W, not the chart coordinates."""
+    from rfl.federated.client import _effective_tensors
+    from rfl.models.spdnet import create_spdnet
+    torch.manual_seed(0)
+    g = create_spdnet(n_classes=4, n_channels=N_CH, hidden_dim=4, seed=0,
+                      stiefel="trivialization")
+    v = create_spdnet(n_classes=4, n_channels=N_CH, hidden_dim=4, seed=1,
+                      stiefel="trivialization")
+    v.load_state_dict(g.state_dict())                      # same W, other chart
+    eg, ev = _effective_tensors(g), _effective_tensors(v)
+    assert "bimap.weight" in eg
+    assert torch.allclose(eg["bimap.weight"][0], ev["bimap.weight"][0], atol=1e-5)
+    other = create_spdnet(n_classes=4, n_channels=N_CH, hidden_dim=4, seed=2,
+                          stiefel="trivialization")
+    d = _effective_tensors(other)["bimap.weight"][0] - eg["bimap.weight"][0]
+    assert float(d.norm()) > 0.1
+    # The client's prox: lambda / 2 ||W_v - W_g||^2 over the weights.
+    c = _client(1, fl_ditto_lambda=2.0, fl_subjects_per_client=1,
+                spdnet_stiefel="trivialization")
+    assert "bimap.parametrizations.weight.original" in dict(
+        c.personal_model.named_parameters())                 # parametrized BiMaps
+    c.personal_model.load_state_dict(other.state_dict())
+    c.local_model.load_state_dict(g.state_dict())
+    seen = {}
+
+    def spy(parts, criterion, trainable, model=None, keep=True, extra=None):
+        seen["prox"] = float(extra(model))
+        raise StopIteration
+    c._step_loss = spy
+    with pytest.raises(StopIteration):
+        c._train_personal(CE, 0.0)
+    w = {n: t for n, (t, _) in _effective_tensors(g).items()}
+    want = sum(float(((t - w[n]) ** 2).sum())
+               for n, (t, _) in _effective_tensors(other).items()
+               if n in w and not n.startswith("batch_norm"))
+    assert seen["prox"] == pytest.approx(want, rel=1e-5) and want > 0.1
+
+
+def test_batch_statistics_use_shuffled_batches_in_dataset_order():
+    c = _client(1, spdnet_use_batch_norm=True, fl_bn_eval_stats="batch",
+                fl_subjects_per_client=1)
+    ev = c.evaluate_local_model(CE, splits=("test",))["test"]
+    ds = c.test_loader.dataset
+    labels = [int(ds[i][1]) for i in range(len(ds))]
+    assert ev["labels"] == labels                    # back in the order of the split
+    order = np.concatenate(c._eval_order)
+    assert sorted(order.tolist()) == list(range(len(ds)))
+    assert order.tolist() != list(range(len(ds)))   # shuffled batches
+    first = [labels[i] for i in order[:8]]
+    assert len(set(first)) > 1
+
+
+def test_routing_hook_ignores_copies_and_clears_after_errors():
+    import copy
+    c = _client(fl_head_scope="subject")
+    clone = copy.deepcopy(c.local_model)
+    with torch.no_grad():
+        clone.classifier.weight.zero_(); clone.classifier.bias.zero_()
+    ds = c.train_loader.dataset
+    x = torch.stack([ds[i][0] for i in range(3)])
+    c._route = c._ids(c._split_subjects["train"][:3])
+    out = clone(x)
+    assert torch.allclose(out, torch.zeros_like(out))        # its own (zero) head
+    c._route = None
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    c._step_parts = boom
+    with pytest.raises(RuntimeError):
+        c._step_loss([(None, x, torch.zeros(3, dtype=torch.long), c._ids([1, 1, 2]))],
+                     CE, True)
+    assert c._route is None
+
+
+def test_batch_statistics_and_sam_leave_the_step_counters():
+    c = _client(1, spdnet_use_batch_norm=True, fl_bn_eval_stats="batch", fl_sam_rho=0.1,
+                fl_subjects_per_client=1)
+    bn = c.local_model.batch_norm
+    c.train_local(1, CE, 0.05)
+    n = bn.training_step
+    assert n == len(list(c.train_steps()))             # one per step, SAM included
+    c.evaluate_local_model(CE, splits=("val", "test"))
+    assert bn.training_step == n
+
+
+@pytest.mark.parametrize("stiefel", ["projection", "trivialization"])
+def test_pooled_run_gives_the_centralised_histories(six_subjects, tmp_path, stiefel):  # noqa: F811
+    from rfl.experiments.run_centralized_experiment import main as central
+    common = [*SPD, "--stiefel", stiefel, "--optimizer", "adam"]
+    r, _ = _run(tmp_path, *common, "--pooled", rounds="3", name="p")
+    central([*COMMON, *common, "--epochs", "3", "--save-dir", str(tmp_path / "c")])
+    rc = json.loads((tmp_path / "c" / "centralized_results.json").read_text())
+    h, hc = r["round_history"], rc["training"]
+    np.testing.assert_allclose(h["avg_train_loss"], hc["train_loss_history"], rtol=1e-5)
+    np.testing.assert_allclose(h["global_val_loss"], hc["val_loss_history"], rtol=1e-5)
+    np.testing.assert_allclose(h["global_test_loss"], hc["test_loss_history"], rtol=1e-5)
+
+
+def test_subject_metrics_compare_pooled_and_federated_runs(six_subjects, tmp_path):  # noqa: F811
+    from rfl.analysis.results import _federated_row
+    red = ["--train-trials-per-class", "3", "--reduced-subjects", "2"]
+    rp, _ = _run(tmp_path, *SPD, "--pooled", "--head-scope", "subject", *red, name="p")
+    rf, _ = _run(tmp_path, *SPD, "--subjects-per-client", "2", "--head-scope", "subject",
+                 *red, name="f")
+    for r in (rp, rf):
+        row = _federated_row(r)
+        accs = {int(k): v for k, v in r["final_metrics"]["per_subject_test_acc"].items()}
+        assert set(accs) == set(range(1, 7))
+        assert row["subject_mean_acc"] == pytest.approx(np.mean(list(accs.values())))
+        reduced = r["fl_info"]["reduced_subjects"]
+        assert len(reduced) == 2
+        assert row["reduced_test_acc"] == pytest.approx(np.mean([accs[s] for s in reduced]))
+    assert rp["fl_info"]["reduced_subjects"] == rf["fl_info"]["reduced_subjects"]
+
+
+def test_capacity_matched_pairs_share_their_arch_label():
+    from rfl.analysis.results import arch_name
+    base = {"model_type": "spdnet", "spdnet_hidden_dim": 4, "spdnet_use_batch_norm": True}
+    fedper = {**base, "fl_local_fc": True}
+    pooled = {**base, "fl_pooled": True, "fl_head_scope": "subject",
+              "fl_bn_scope": "subject"}
+    assert arch_name(fedper) == arch_name(pooled)
+    assert arch_name({**base, "fl_pooled": True}) == arch_name({**base, "fl_fedbn": False})
+    k3 = {"fl_subjects_per_client": 3}
+    assert arch_name({**base, **k3, "fl_bn_scope": "subject"}) == arch_name(
+        {**base, **k3, "fl_pooled": True, "fl_bn_scope": "subject"})
+
+
+def test_local_clients_can_keep_a_head_per_subject(six_subjects, tmp_path):  # noqa: F811
+    r, out = _run(tmp_path, *SPD, "--subjects-per-client", "2", "--head-scope",
+                  "subject", "--local-only", "--report", "selected", rounds="3")
+    assert r["personalisation"] == "local_hsubject"
+    states = torch.load(out / "client_states.pt")["local_states"][0]
+    assert "@subject/1/classifier.weight" in states
+
+
+def test_fedbs_options_are_checked_before_the_inert_rules():
+    from rfl.experiments.run_federated_experiment import check_command
+    base = ["--dataset", "BNCI2014_001", *EEG, "--save-dir", "x", "--fedbs"]
+    check_command(base + ["--bn-eval-batch-size", "16"])
+    for bad in (["--sam-rho", "0"], ["--bn-eval-stats", "running"], ["--no-fedbn"],
+                ["--bn-scope", "shared"]):
+        with pytest.raises(SystemExit):
+            check_command(base + bad)

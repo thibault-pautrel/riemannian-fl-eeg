@@ -20,6 +20,7 @@ def study() -> Protocol:
         space={"nodp": {"lr": LR, "batch_size": SETTINGS["batches"], "horizon": BUDGET},
                "dp": {}},
         search="staged", stage_keys=[["lr", "batch_size"]],
+        refit_args=(),         # --bn-per-subject refuses a head re-fit
         sweep_seeds=SWEEP_SEEDS, final_seeds=FINAL_SEEDS, name=NAME)
 
 

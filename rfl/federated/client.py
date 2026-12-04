@@ -134,8 +134,10 @@ class FLClient:
         # A head finer than the unit: each trial is routed to the copy of its domain.
         self.route_head = routes_head(self.levels)
         self._route: Optional[torch.Tensor] = None     # head copy of each trial
+        self._route_owner: Optional[nn.Module] = None
         self._split_subjects: Dict[str, np.ndarray] = {}
         self._head_domains: List[Any] = []
+        self._eval_order: List[np.ndarray] = []
         # Statistics below the client (bn_recalibration.recalibrate_clients).
         self.per_subject = self.levels["bn_stats"] is not None
         self.group_of: Dict[Any, Any] = dict(groups or {})
@@ -318,8 +320,8 @@ class FLClient:
         """Forward hook of the head: with `_route` set, each trial goes through the
         head copy of its domain (`_route` gives its position in `_head_domains`)."""
         ids = self._route
-        if ids is None:
-            return None
+        if ids is None or module is not self._route_owner:
+            return None                          # no routing, or a copy of the model
         x = inputs[0]
         if len(ids) != x.shape[0]:
             raise RuntimeError(f"head routing: {len(ids)} domains for {x.shape[0]} trials")
@@ -392,12 +394,30 @@ class FLClient:
                 self._head_w = next(n for n in head_names if n.endswith(".weight"))
                 self._head_b = next((n for n in head_names if n.endswith(".bias")), None)
                 router = self._route_head
+                self._route_owner = owner
                 owner.register_forward_hook(
                     lambda module, inputs, output: router(module, inputs, output))
+        self._warn_idle()
         self._current_unit = None
         first = next(iter(self._unit_data), None)
         if first is not None:
             self.use_unit(first)
+
+    def _warn_idle(self) -> None:
+        """Warn about copies that never train but are evaluated: a head copy without
+        training trials, a batch-norm unit with fewer than two (`train_steps`)."""
+        train = self._split_subjects.get("train", np.array([]))
+        idle = []
+        if "head" in self._domain_params:
+            idle += [f"head {d}" for d in self._head_domains
+                     if not any(self.head_domain_of(s) == d for s in train.tolist())]
+        if self.per_unit:
+            idle += [f"{self.unit_level} {u}" for u, d in self._unit_data.items()
+                     if len(d["train"]) < 2]
+        if idle:
+            logger.warning(f"[Client {self.client_id}] copies that keep their initial "
+                           f"values (too few training trials): {', '.join(idle)}. Their "
+                           "trials are still evaluated.")
 
     def use_unit(self, unit) -> None:
         """Load the copies of `unit`: swap in its parameters, copy in its statistics."""
@@ -460,7 +480,7 @@ class FLClient:
             model.apply_constraints()
             return
         current = self._current_unit
-        for params in heads.values():
+        for params in list(heads.values()) + [heads[self._head_domains[0]]]:
             for n, p in params.items():
                 owner, attr = self._owners[n]
                 owner._parameters[attr] = p
@@ -587,27 +607,46 @@ class FLClient:
         if split not in loaders:
             raise ValueError(f"Unknown split {split!r} (expected train/val/test)")
         if not self.per_unit:                    # (the training loader shuffles)
-            if not self.route_head:
-                if batch_size is None:
-                    yield from loaders[split]
-                else:
-                    yield from _fixed_batches(loaders[split].dataset, batch_size)
-                return
             ds = loaders[split].dataset
-            yield from self._routed(
-                make_loader(ds, int(self.config.batch_size), shuffle=False)
-                if batch_size is None else _fixed_batches(ds, batch_size),
-                self._split_subjects[split])
+            if batch_size is None:
+                if not self.route_head:
+                    yield from loaders[split]
+                    return
+                batches, subjects = (make_loader(ds, int(self.config.batch_size),
+                                                 shuffle=False),
+                                     self._split_subjects.get(split))
+            else:
+                order = self._eval_permutation(len(ds), 0)
+                batches = _fixed_batches(ds, batch_size, order)
+                subjects = (self._split_subjects[split][order] if self.route_head
+                            else None)
+            yield from (self._routed(batches, subjects) if self.route_head else batches)
             return
         bs = int(self.config.batch_size)
+        offset = 0
         for unit, data in self._unit_data.items():
             self.use_unit(unit)
-            batches = (make_loader(data[split], bs, shuffle=False) if batch_size is None
-                       else _fixed_batches(data[split], batch_size))
+            subjects = data[f"{split}_subjects"]
+            if batch_size is None:
+                batches = make_loader(data[split], bs, shuffle=False)
+            else:
+                order = self._eval_permutation(len(data[split]), offset)
+                batches = _fixed_batches(data[split], batch_size, order)
+                subjects = subjects[order]
+            offset += len(data[split])
             if self.route_head:
-                yield from self._routed(batches, data[f"{split}_subjects"])
+                yield from self._routed(batches, subjects)
             else:
                 yield from batches
+
+    def _eval_permutation(self, n: int, offset: int) -> np.ndarray:
+        """Order of the evaluation batches with batch statistics: a fixed shuffle, so
+        that no batch holds one class when a dataset stores its trials class by class
+        (as Cho2017), as the code of FedBS shuffles its test batches. The positions,
+        shifted by `offset`, are kept to put the predictions back in order."""
+        order = np.random.RandomState(0).permutation(n)
+        self._eval_order.append(order + offset)
+        return order
 
     def _routed(self, batches, subjects):
         """The batches of an unshuffled split, `_route` set to the head copy of each of
@@ -631,8 +670,8 @@ class FLClient:
         runs of b trials, a last run shorter than min(SUB_MIN, b) joining the one
         before, with b = max(min(SUB_MIN, B), round(B / s)) for s units. The epoch is a
         series of passes: each pass takes one run of every unit with runs left, in
-        random order, and splits them into balanced steps of about
-        D = max(1, round(B / b)) units. A step thus holds about B trials of distinct
+        random order, and splits them into round(len / D) balanced steps (at least
+        one), D = max(1, round(B / b)) units each on average. A step thus holds about B trials of distinct
         units, and each trial is seen once per epoch. With a batch norm, a unit with
         fewer than two training trials is left out (batch statistics need two).
         """
@@ -669,7 +708,7 @@ class FLClient:
             if not left:
                 return
             left = [left[i] for i in torch.randperm(len(left)).tolist()]
-            n_steps = -(-len(left) // D)
+            n_steps = max(1, round(len(left) / D))
             for group in (left[i::n_steps] for i in range(n_steps)):
                 step = []
                 for s in group:
@@ -867,6 +906,12 @@ class FLClient:
         gradient of the mean loss of the whole step. `extra(model)` adds a term to the
         loss of the step (Ditto). Returns (sum of the losses, correct, trials)."""
         model = self.local_model if model is None else model
+        try:
+            return self._step_parts(parts, criterion, trainable, model, keep, extra)
+        finally:
+            self._route = None
+
+    def _step_parts(self, parts, criterion, trainable, model, keep, extra):
         n_step = sum(int(part[2].size(0)) for part in parts)
         loss_sum, correct = 0.0, 0
         for part in parts:
@@ -915,6 +960,7 @@ class FLClient:
             for p, e in zip(with_grad, eps):
                 p.add_(e)
             saved = {k: b.detach().clone() for k, b in model.named_buffers()}
+            steps = _step_counters(model)
         for p in params:
             p.grad = None
         self._step_loss(parts, criterion, True, model=model, keep=False)
@@ -923,6 +969,7 @@ class FLClient:
                 p.sub_(e)
             for k, b in model.named_buffers():
                 b.copy_(saved[k])
+        _restore_counters(steps)
         self._current_unit = None
 
     # ------------------------------------------------------------------ #
@@ -938,12 +985,15 @@ class FLClient:
         v = self.personal_model
         lam = float(self.config.fl_ditto_lambda)
         skip = self._skip_keys()
-        w = {n: p.detach().clone() for n, p in self.local_model.named_parameters()
-             if n not in skip}
-        pairs = [(p, w[n]) for n, p in v.named_parameters() if n in w and p.requires_grad]
+        # The weights themselves (W of a parametrized BiMap, not its chart coordinates:
+        # the received model and the personal one use different charts).
+        w = {n: t.detach().clone()
+             for n, (t, raw) in _effective_tensors(self.local_model).items()
+             if not any(r in skip for r in raw)}
 
         def prox(model):
-            return 0.5 * lam * sum(((p - g) ** 2).sum() for p, g in pairs)
+            eff = _effective_tensors(model)
+            return 0.5 * lam * sum(((eff[n][0] - g) ** 2).sum() for n, g in w.items())
 
         params = [p for p in v.parameters() if p.requires_grad]
         if not params:
@@ -1032,6 +1082,7 @@ class FLClient:
         layers = [m for m in model.modules() if isinstance(m, _BatchNorm) or _is_spd_bn(m)]
         modes = [(m, m.training) for m in layers]
         saved = {k: b.detach().clone() for k, b in model.named_buffers()}
+        steps = _step_counters(model)
         for m in layers:
             m.train()
         try:
@@ -1039,6 +1090,7 @@ class FLClient:
         finally:
             for m, mode in modes:
                 m.train(mode)
+            _restore_counters(steps)
             with torch.no_grad():
                 for k, b in model.named_buffers():
                     b.copy_(saved[k])
@@ -1054,6 +1106,7 @@ class FLClient:
             total = 0
             preds: List[int] = []
             labels_all: List[int] = []
+            self._eval_order = []
 
             with torch.no_grad():
                 for inputs, labels in self.batches(split, batch_size):
@@ -1070,6 +1123,12 @@ class FLClient:
                     total_loss += float(loss.detach()) * bs
                     preds.extend(predicted.cpu().numpy().tolist())
                     labels_all.extend(labels.cpu().numpy().tolist())
+            if batch_size is not None and self._eval_order:
+                # Shuffled batches (_eval_permutation): back to the order of the split.
+                order = np.concatenate(self._eval_order)
+                p_arr, l_arr = np.empty(total, dtype=int), np.empty(total, dtype=int)
+                p_arr[order], l_arr[order] = preds, labels_all
+                preds, labels_all = p_arr.tolist(), l_arr.tolist()
 
             out[split] = {
                 'loss': total_loss / total if total else 0.0,
@@ -1082,17 +1141,52 @@ class FLClient:
         return out
 
 
-def _fixed_batches(dataset, batch_size: int):
-    """Batches of `batch_size` consecutive items of `dataset`, the last one joining the
-    one before when it would hold a single item (no batch statistics on one trial)."""
+def _fixed_batches(dataset, batch_size: int, order=None):
+    """Batches of `batch_size` items of `dataset`, taken in `order` (default: in order),
+    the last one joining the one before when it would hold a single item (no batch
+    statistics on one trial)."""
     from torch.utils.data import default_collate
     n = len(dataset)
+    order = np.arange(n) if order is None else np.asarray(order)
     starts = list(range(0, n, int(batch_size)))
     if len(starts) > 1 and n - starts[-1] == 1:
         starts.pop()
     for i, st in enumerate(starts):
         end = starts[i + 1] if i + 1 < len(starts) else n
-        yield default_collate([dataset[j] for j in range(st, end)])
+        yield default_collate([dataset[int(j)] for j in order[st:end]])
+
+
+def _step_counters(model: nn.Module) -> List[Tuple[nn.Module, int]]:
+    """The step counters of the SPD batch norms (an attribute, not a buffer: it drives
+    the momentum schedules), to put back after forwards that are not training steps."""
+    return [(m, m.training_step) for m in model.modules()
+            if isinstance(getattr(m, "training_step", None), int)]
+
+
+def _restore_counters(steps: List[Tuple[nn.Module, int]]) -> None:
+    for m, n in steps:
+        m.training_step = n
+
+
+def _effective_tensors(model: nn.Module) -> Dict[str, Tuple[torch.Tensor, List[str]]]:
+    """name -> (tensor, names of its raw parameters) for every weight of `model`: a
+    plain parameter, or the value of a parametrized one (W of a BiMap under the
+    orthogonal parametrization), named as in the model's state dict."""
+    from torch.nn.utils import parametrize
+    out = {}
+    for mname, mod in model.named_modules():
+        if "parametrizations" in mname.split("."):
+            continue                       # inside a parametrization
+        pre = f"{mname}." if mname else ""
+        if parametrize.is_parametrized(mod):
+            for attr, plist in mod.parametrizations.items():
+                raw = [f"{pre}parametrizations.{attr}.{n}"
+                       for n, _ in plist.named_parameters()]
+                out[pre + attr] = (getattr(mod, attr), raw)
+        for n, p in mod._parameters.items():
+            if p is not None:
+                out[pre + n] = (p, [pre + n])
+    return out
 
 
 class _Indexed(torch.utils.data.Dataset):

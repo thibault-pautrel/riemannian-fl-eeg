@@ -227,6 +227,10 @@ class FLServer:
 
     def broadcast_global_model(self, clients: List[FLClient]):
         """Send the global state to `clients`, which keep their local keys."""
+        if getattr(self.config, "fl_pooled", False):
+            # One client: the global model is its own model. Reloading it would re-centre
+            # the chart of a parametrized BiMap, which centralised training never does.
+            return
         for client in clients:
             client.receive_global_model(self.global_state_dict)
 
@@ -726,7 +730,8 @@ class FLServer:
         for client in clients:                 # every client, not just the participants
             # In local-only mode the global state is never updated.
             try:
-                if local_only:
+                if local_only or getattr(self.config, "fl_pooled", False):
+                    # (pooled: the client's model is the global model)
                     evals = client.evaluate_local_model(criterion, splits=("val", "test"))
                 elif getattr(client, "personal_model", None) is not None:
                     # Ditto: the personal models are the deployed models.
@@ -752,8 +757,10 @@ class FLServer:
             val_preds.extend(v['predictions']);  val_labels.extend(v['labels'])
             test_preds.extend(t['predictions']); test_labels.extend(t['labels'])
             subs = getattr(client, 'test_subjects', None)
+            # Clients of several subjects: each subject's accuracy (clients of one subject
+            # are their own per-client accuracy).
             if (subs is not None and self.config.fl_client_partition == 'subject'
-                    and len(np.unique(subs)) > 1
+                    and len(getattr(client, 'subjects', [])) > 1
                     and len(subs) == len(t['predictions'])):
                 hit = np.asarray(t['predictions']) == np.asarray(t['labels'])
                 subject_accs.update({str(s): float(hit[subs == s].mean())
@@ -1053,6 +1060,7 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
     clients: List[FLClient] = []
     for client_id, subs in enumerate(client_subjects):
         reduced = False
+        reduced_subs: List[Any] = []
         if iid:
             tr, va, te = (sorted(p[client_id]) for p in parts)
             subs = sorted({int(s) for s in subject_of[tr + va + te]})
@@ -1069,6 +1077,7 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
                         tr_s, va_s, y_all, int(n_cal), config.calibration_val_fraction,
                         config.calibration_order, subject_rng(config.seed, position[int(sub)]))
                     reduced = True
+                    reduced_subs.append(int(sub))
                     if info["short_classes"] and verbose:
                         logger.info(f"[Data] subject {sub}: {info['short_classes']} "
                                     f"class(es) with fewer than {n_cal} trials in the "
@@ -1096,6 +1105,9 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
             X_all[tr], y_all[tr], X_all[va], y_all[va], X_all[te], y_all[te],
             verbose=False, subject_of=(owner[tr], owner[va], owner[te]))
         client.reduced = reduced
+        # The reduced subjects of the client (IID clients: all of them, when reduced).
+        client.reduced_subjects = (sorted(int(x) for x in subs) if iid and reduced
+                                   else reduced_subs)
         clients.append(client)
 
     if verbose:
