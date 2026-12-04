@@ -84,15 +84,27 @@ RULES: List[Rule] = [
     (REFIT, lambda a: _refit_on(a), "only acts with --head-refit-epochs (a non-zero grid)"),
     (FEDERATION, lambda a: not a.local_only,
      "has no effect with --local-only (nothing is aggregated)"),
-    (("local_head_mode",), lambda a: a.local_fc, "only acts with --local-fc"),
+    (("local_head_mode",),
+     lambda a: a.local_fc or getattr(a, "head_scope", None) in ("client", "subject"),
+     "only acts with --local-fc (or --head-scope client/subject)"),
     (("secure_aggregation", "dp_adaptive_clip"), lambda a: a.dp_level == "client",
      "only acts with --dp-level client"),
     (("dp_clip_quantile", "dp_clip_lr", "dp_clip_budget"),
      lambda a: a.dp_adaptive_clip, "only acts with --dp-adaptive-clip"),
     (("dp_accountant_h", "dp_accounting", "dp_compare_prirfed"),
      lambda a: a.dp_level == "record", "only acts with --dp-level record"),
-    (("bn_per_subject",), lambda a: a.subjects_per_client > 1,
-     "only acts with --subjects-per-client above 1 (one subject: per client)"),
+    (("bn_per_subject",),
+     lambda a: a.subjects_per_client > 1 or getattr(a, "pooled", False),
+     "only acts with --subjects-per-client above 1 or --pooled (one subject: per "
+     "client)"),
+    (("reeig_floors_from",), lambda a: a.reeig_percentile is not None,
+     "only acts with --reeig-percentile"),
+    (("bn_eval_batch_size",), lambda a: getattr(a, "bn_eval_stats", "running") == "batch",
+     "only acts with --bn-eval-stats batch (or --fedbs)"),
+    (("ditto_epochs",), lambda a: getattr(a, "ditto_lambda", None) is not None,
+     "only acts with --ditto-lambda"),
+    (("bn_scope",), _bn_layer, "needs a batch norm (--use-batch-norm, or "
+     "--eegnet-norm-type batch)"),
     (("bn_per_subject",), _bn_layer, "needs a batch norm (--use-batch-norm)"),
     (("test_split_seed",), lambda a: getattr(a, "split_mode", "global") == "subject",
      "only acts with --split-mode subject"),
@@ -255,6 +267,11 @@ FIELD_FLAGS = {
     "fl_client_partition": "--client-partition", "spdnet_stiefel": "--stiefel",
     "spdnet_reeig_percentile": "--reeig-percentile",
     "spdnet_reeig_percentile_2": "--reeig-percentile-2",
+    "spdnet_reeig_floors_from": "--reeig-floors-from", "fl_pooled": "--pooled",
+    "fl_head_scope": "--head-scope", "fl_bn_scope": "--bn-scope",
+    "fl_fedrep_head_epochs": "--fedrep-head-epochs", "fl_sam_rho": "--sam-rho",
+    "fl_bn_eval_stats": "--bn-eval-stats", "fl_bn_eval_batch_size": "--bn-eval-batch-size",
+    "fl_ditto_lambda": "--ditto-lambda", "fl_ditto_epochs": "--ditto-epochs",
     "optimizer": "--optimizer", "sgd_momentum": "--momentum",
     "fl_local_head_mode": "--local-head-mode", "fl_local_only": "--local-only",
     "target_subjects": "--target-subjects", "target_role": "--target-role",
@@ -319,6 +336,8 @@ def resolve_reeig_percentile(p, args, src: str) -> None:
             p.error("--reeig-percentile-2 sets the floor of block 2: it needs two blocks "
                     "in --hidden-dims")
         q = [q, q2]
+    if getattr(args, "reeig_floors_from", "file") == "train":
+        return                  # the runner computes them on its training covariances
     from rfl.experiments.analyze_covariances import floors_for
     try:
         args.epsilons = floors_for(src, args.hidden_dims, args.use_batch_norm, q,
@@ -338,9 +357,12 @@ def input_domain_tag(args):
     k = getattr(args, "subjects_per_client", None)
     if k is None or getattr(args, "client_partition", "subject") == "iid":
         return input_tag("all")
-    if k == 1 or getattr(args, "bn_per_subject", False):
+    scope = getattr(args, "bn_scope", None)
+    if getattr(args, "bn_per_subject", False) or scope == "subject":
         return input_tag("subject")
-    return input_tag(int(k))
+    if getattr(args, "pooled", False) and scope in (None, "shared"):
+        return input_tag("all")          # one batch norm for the pooled subjects
+    return input_tag("subject") if k == 1 else input_tag(int(k))
 
 
 def with_flags(message: str) -> str:

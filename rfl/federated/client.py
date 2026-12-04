@@ -8,13 +8,24 @@ Some state never leaves the client:
   class names. `config.fl_fedbn=False` shares them instead.
 * The classifier head, when `use_local_fc` is set (FedPer). It is stripped from the
   uploaded state dict, so each client keeps its own head.
-* With `config.fl_bn_per_subject`, the running statistics of the normalisation layers
-  are kept per subject of the client (domain-specific batch norm, Kobler et al.,
-  NeurIPS 2022). As there, a training step of about B trials takes sub-batches of
-  about max(SUB_MIN, B / s) trials (s subjects) from distinct subjects of the client,
-  normalises each sub-batch with the statistics of its subject (and updates them), and
-  makes one optimiser step on the loss of the whole batch (`train_steps`). Evaluation uses the statistics of the subject of each trial.
-  The trainable parameters (SPD bias, head) stay per client.
+* Parts kept below the client (rfl/federated/domains.py): a head per subject
+  (`fl_head_scope='subject'`), a batch norm per subject (`fl_bn_scope='subject'`,
+  parameters and statistics), the running statistics only per subject
+  (`fl_bn_per_subject`, domain-specific batch norm, Kobler et al., NeurIPS 2022), and
+  in a pooled run (`fl_pooled`, every subject in one client) one copy per group of
+  subjects. A batch norm below the client needs batches of one domain: as in Kobler et
+  al., a training step of about B trials then takes sub-batches of about
+  max(SUB_MIN, B / s) trials (s units) from distinct units of the client (a unit is a
+  subject, or a group, the level of the batch-norm parts), loads the copies of the unit
+  before each sub-batch, and makes one optimiser step on the loss of the whole batch
+  (`train_steps`). Evaluation loads the copies of the unit of each trial. A parameter
+  kept per domain has one torch Parameter per domain, swapped into the module
+  (`use_unit`), so that the gradient of a sub-batch reaches the copy of its domain
+  only, and a copy absent from a step gets no gradient (Adam leaves it as it is).
+  Statistics are copied in and out. A head finer than the unit needs no sub-batches:
+  each trial of a (mixed) batch goes through the copy of its subject or group
+  (`_route`), so that a head per subject leaves the batches, and the batch norm, as
+  they are without it.
 
 The key sets are computed once, in `set_model`, which also freezes the parameters that
 do not train during the rounds: the trunk with `config.freeze_trunk`, and a personal
@@ -22,7 +33,12 @@ head with `config.fl_local_head_mode == 'frozen'`.
 
 A non-private round of local training is `n_epochs` passes over a shuffled DataLoader
 of batch size B, so ceil(m_i / B) steps per epoch, the last one on the remaining
-m_i mod B records, with `config.optimizer` (Adam or SGD). With --stiefel projection an
+m_i mod B records, with `config.optimizer` (Adam or SGD). Options of the round:
+FedRep (`fl_fedrep_head_epochs`: head epochs with the trunk frozen, then trunk epochs
+with the head frozen), SAM (`fl_sam_rho`, the gradient taken at w + rho g / ||g||),
+Ditto (`fl_ditto_lambda`: a personal model trained first, towards the received global
+model). Evaluation can use the statistics of each batch instead of the running ones
+(`fl_bn_eval_stats='batch'`, FedBS). With --stiefel projection an
 SPDNet step is followed by the polar projection of the BiMap weights
 (`SPDNet.project_stiefel`). With --stiefel trivialization the weights stay orthonormal
 by construction.
@@ -34,9 +50,10 @@ rfl/federated/privacy/dp_client.py subclasses this class and overrides `train_lo
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
-from typing import Any, Dict, List, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -77,11 +94,13 @@ class FLClient:
             rfl/federated/param_groups.py (`FLConfig.fl_fedbn`, True by default). False
             shares them: the received global values overwrite them.
         use_local_fc: keep the classifier head local and out of the aggregation.
+        groups: group of each subject in a pooled client (`fl_pooled`), None otherwise.
     """
 
     def __init__(self, client_id: int, subjects: List[Any], dataset_name: str,
                  config: Any, device: torch.device,
-                 use_fedbn: bool = True, use_local_fc: bool = False):
+                 use_fedbn: bool = True, use_local_fc: bool = False,
+                 groups: Optional[Dict[Any, Any]] = None):
         self.client_id = client_id
         self.subjects = subjects
         self.dataset_name = dataset_name
@@ -105,12 +124,30 @@ class FLClient:
 
         self.local_model: nn.Module | None = None
 
-        # Per-subject statistics (config.fl_bn_per_subject): the datasets of each
-        # subject and the running statistics of each subject.
-        self.per_subject = bool(getattr(config, "fl_bn_per_subject", False))
-        self._subject_data: Dict[Any, Dict[str, Any]] = {}
-        self._subject_buffers: Dict[Any, Dict[str, torch.Tensor]] = {}
-        self._current_subject = None
+        # Parts below the client (rfl/federated/domains.py): the level of each part,
+        # the unit of the sub-batches, the datasets of each unit, and the copies of
+        # each domain (parameters: one Parameter per domain; statistics: tensors).
+        from rfl.federated.domains import personal_levels, routes_head, unit_level
+        self.levels = personal_levels(config)
+        self.unit_level = unit_level(self.levels)
+        self.per_unit = self.unit_level is not None
+        # A head finer than the unit: each trial is routed to the copy of its domain.
+        self.route_head = routes_head(self.levels)
+        self._route: Optional[torch.Tensor] = None     # head copy of each trial
+        self._split_subjects: Dict[str, np.ndarray] = {}
+        self._head_domains: List[Any] = []
+        # Statistics below the client (bn_recalibration.recalibrate_clients).
+        self.per_subject = self.levels["bn_stats"] is not None
+        self.group_of: Dict[Any, Any] = dict(groups or {})
+        self._unit_data: Dict[Any, Dict[str, Any]] = {}
+        self._domain_buffers: Dict[Any, Dict[str, torch.Tensor]] = {}
+        self._domain_params: Dict[str, Dict[Any, Dict[str, nn.Parameter]]] = {}
+        self._owners: Dict[str, Tuple[nn.Module, str]] = {}
+        self._swapped: Set[str] = set()           # parameter names kept per domain
+        self._current_unit = None
+        # Ditto: the personal model and its optimiser.
+        self.personal_model: nn.Module | None = None
+        self._personal_optimizer = None
 
     # ------------------------------------------------------------------ #
     #  Data
@@ -145,28 +182,40 @@ class FLClient:
             shrinkage=self.config.cov_shrinkage,
             regularization=self.config.cov_regularization,
         )
-        if self.per_subject:
-            if subject_of is None:
-                raise ValueError("per-subject statistics need the subject of each trial")
+        if (self.per_unit or self.route_head) and subject_of is None:
+            raise ValueError("parts kept per subject or per group need the subject of "
+                             "each trial")
+        if subject_of is not None:
+            self._split_subjects = {split: np.asarray(o) for split, o in
+                                    zip(("train", "val", "test"), subject_of)}
+        if self.per_unit:
             from torch.utils.data import ConcatDataset
             arrays = {"train": (X_train, y_train), "val": (X_val, y_val),
                       "test": (X_test, y_test)}
             subs = [np.asarray(o) for o in subject_of]
-            self._subject_data = {}
-            for sub in sorted({x for o in subs for x in o.tolist()}):
-                self._subject_data[sub] = {
-                    split: build_dataset(X[o == sub], y[o == sub], kind, **ds_kwargs)
-                    for (split, (X, y)), o in zip(arrays.items(), subs)}
+            units = [np.array([self.unit_of(x) for x in o.tolist()]) for o in subs]
+            self._unit_data = {}
+            for u in sorted({x for o in units for x in o.tolist()}):
+                self._unit_data[u] = {
+                    split: build_dataset(X[o == u], y[o == u], kind, **ds_kwargs)
+                    for (split, (X, y)), o in zip(arrays.items(), units)}
+                # The subject of each trial of the unit, in order.
+                for split, o, uo in zip(("train", "val", "test"), subs, units):
+                    self._unit_data[u][f"{split}_subjects"] = o[uo == u]
             train_ds, val_ds, test_ds = (
-                ConcatDataset([d[split] for d in self._subject_data.values()])
+                ConcatDataset([d[split] for d in self._unit_data.values()])
                 for split in ("train", "val", "test"))
             self.test_subjects = np.concatenate(
-                [np.full(len(d["test"]), sub) for sub, d in self._subject_data.items()])
+                [d["test_subjects"] for d in self._unit_data.values()])
+            self.train_subjects = np.concatenate(
+                [d["train_subjects"] for d in self._unit_data.values()])
         else:
             # The subject of each test trial, in the order of batches('test'), for the
             # per-subject accuracies of a client of several subjects.
             self.test_subjects = (np.asarray(subject_of[2]) if subject_of is not None
                                   else None)
+            self.train_subjects = (np.asarray(subject_of[0]) if subject_of is not None
+                                   else np.full(len(y_train), self.client_id))
             train_ds = build_dataset(X_train, y_train, kind, **ds_kwargs)
             val_ds = build_dataset(X_val, y_val, kind, **ds_kwargs)
             test_ds = build_dataset(X_test, y_test, kind, **ds_kwargs)
@@ -228,21 +277,197 @@ class FLClient:
         else:
             self._local_fc_param_names = set()
 
-        if self.per_subject:
-            if not self._bn_buffer_names:
-                raise ValueError("per-subject statistics need a normalisation layer kept "
-                                 "on the client (FedBN)")
-            initial = self._buffers()
-            self._subject_buffers = {s: {k: v.clone() for k, v in initial.items()}
-                                     for s in self._subject_data}
-            self._current_subject = None
-
         # Parameters that do not train during the rounds.
         if bool(getattr(self.config, "freeze_trunk", False)):
             freeze_trunk(self.local_model)
         if (self._local_fc_param_names
                 and getattr(self.config, "fl_local_head_mode", "train") == "frozen"):
             freeze_params(self.local_model, self._local_fc_param_names)
+
+        if any(self.levels.values()):
+            self._make_domains()
+        if getattr(self.config, "fl_ditto_lambda", None) is not None:
+            # Ditto: the personal model starts from the initial global model.
+            self.personal_model = copy.deepcopy(self.local_model)
+            self._personal_optimizer = None
+
+    # ------------------------------------------------------------------ #
+    #  Units and domains (parts kept per subject or per group)
+    # ------------------------------------------------------------------ #
+    def unit_of(self, subject):
+        """The unit of the sub-batches of `subject`: the subject, or its group."""
+        return subject if self.unit_level == "subject" else self.group_of.get(subject, 0)
+
+    def _domain(self, level: Optional[str], unit):
+        """The domain of `unit` at `level` ('subject' or 'group')."""
+        if level == self.unit_level:
+            return unit
+        return self.group_of.get(unit, 0)          # level 'group', unit a subject
+
+    def head_domain_of(self, subject):
+        """The head copy of the trials of `subject`: its own, or its group's."""
+        return subject if self.levels["head"] == "subject" else self.group_of.get(subject, 0)
+
+    def _ids(self, subjects) -> torch.Tensor:
+        """Positions in `_head_domains` of the head copies of these trials."""
+        pos = {d: i for i, d in enumerate(self._head_domains)}
+        return torch.as_tensor([pos[self.head_domain_of(s)] for s in np.asarray(subjects)],
+                               dtype=torch.long)
+
+    def _route_head(self, module: nn.Module, inputs, output):
+        """Forward hook of the head: with `_route` set, each trial goes through the
+        head copy of its domain (`_route` gives its position in `_head_domains`)."""
+        ids = self._route
+        if ids is None:
+            return None
+        x = inputs[0]
+        if len(ids) != x.shape[0]:
+            raise RuntimeError(f"head routing: {len(ids)} domains for {x.shape[0]} trials")
+        ids = ids.to(x.device)
+        out = output.new_empty(output.shape)
+        for i in torch.unique(ids).tolist():
+            m = ids == i
+            params = self._domain_params["head"][self._head_domains[i]]
+            out[m] = nn.functional.linear(x[m], params[self._head_w],
+                                          params.get(self._head_b))
+        return out
+
+    def _units_of_domain(self, level: str, domain) -> List[Any]:
+        return [u for u in self._unit_data if self._domain(level, u) == domain]
+
+    def _make_domains(self) -> None:
+        """One copy per domain of each part below the client (module docstring).
+
+        The parameters of a part get one Parameter per domain, each a copy of the
+        initial value; the module's own Parameter is replaced. Statistics get a copy of
+        their initial value per domain.
+        """
+        from rfl.federated.param_groups import (identify_bn_param_names,
+                                                identify_classifier_param_names)
+        model = self.local_model
+        params = dict(model.named_parameters())
+        parts = {"head": identify_classifier_param_names(model),
+                 "bn_params": identify_bn_param_names(model)}
+        if self.levels["head"] and not self._local_fc_param_names:
+            raise ValueError("a head per subject or group must stay on the client "
+                             "(use_local_fc)")
+        if self.levels["bn_params"] and not self._bn_param_names:
+            raise ValueError("a batch norm per subject or group must stay on the client "
+                             "(FedBN)")
+        self._domain_params = {}
+        subjects = sorted({s for o in self._split_subjects.values() for s in o.tolist()})
+        for part, names in parts.items():
+            level = self.levels[part]
+            if not level:
+                continue
+            domains = (sorted({self.head_domain_of(s) for s in subjects}) if part == "head"
+                       else sorted({self._domain(level, u) for u in self._unit_data}))
+            for n in names:
+                mod, attr = n.rsplit(".", 1)
+                self._owners[n] = (model.get_submodule(mod), attr)
+                self._swapped.add(n)
+            self._domain_params[part] = {
+                d: {n: nn.Parameter(params[n].detach().clone(),
+                                    requires_grad=params[n].requires_grad)
+                    for n in sorted(names)}
+                for d in domains}
+        if self.levels["bn_stats"]:
+            if not self._bn_buffer_names:
+                raise ValueError("statistics per subject or group need a normalisation "
+                                 "layer kept on the client (FedBN)")
+            initial = self._buffers()
+            level = self.levels["bn_stats"]
+            self._domain_buffers = {
+                d: {k: v.clone() for k, v in initial.items()}
+                for d in sorted({self._domain(level, u) for u in self._unit_data})}
+        if "head" in self._domain_params:
+            self._head_domains = list(self._domain_params["head"])
+            # The module holds the first copy (its state dict shows a real head).
+            for n, p in self._domain_params["head"][self._head_domains[0]].items():
+                owner, attr = self._owners[n]
+                owner._parameters[attr] = p
+            if self.route_head:
+                head_names = sorted(self._domain_params["head"][self._head_domains[0]])
+                owner, _ = self._owners[head_names[0]]
+                self._head_w = next(n for n in head_names if n.endswith(".weight"))
+                self._head_b = next((n for n in head_names if n.endswith(".bias")), None)
+                router = self._route_head
+                owner.register_forward_hook(
+                    lambda module, inputs, output: router(module, inputs, output))
+        self._current_unit = None
+        first = next(iter(self._unit_data), None)
+        if first is not None:
+            self.use_unit(first)
+
+    def use_unit(self, unit) -> None:
+        """Load the copies of `unit`: swap in its parameters, copy in its statistics."""
+        if unit == self._current_unit:
+            return
+        for part, by_domain in self._domain_params.items():
+            if part == "head" and self.route_head:
+                continue                         # routed trial by trial
+            for n, p in by_domain[self._domain(self.levels[part], unit)].items():
+                owner, attr = self._owners[n]
+                owner._parameters[attr] = p
+        if self._domain_buffers:
+            bufs = dict(self.local_model.named_buffers())
+            with torch.no_grad():
+                for k, v in self._domain_buffers[
+                        self._domain(self.levels["bn_stats"], unit)].items():
+                    bufs[k].copy_(v)
+        self._current_unit = unit
+
+    def keep_unit(self, unit) -> None:
+        """Store the statistics of the model as those of the domain of `unit`."""
+        if self._domain_buffers:
+            self._domain_buffers[self._domain(self.levels["bn_stats"], unit)] = \
+                self._buffers()
+
+    # The names of the per-subject statistics before the scopes.
+    use_subject = use_unit
+    keep_subject = keep_unit
+
+    @property
+    def _subject_data(self) -> Dict[Any, Dict[str, Any]]:
+        return self._unit_data
+
+    @property
+    def _subject_buffers(self) -> Dict[Any, Dict[str, torch.Tensor]]:
+        return self._domain_buffers
+
+    def trainable_parameters(self) -> List[nn.Parameter]:
+        """Every Parameter the local training updates, the copies of every domain
+        included (in model order, then domain order)."""
+        out = [p for n, p in self.local_model.named_parameters() if n not in self._swapped]
+        for by_domain in self._domain_params.values():
+            for d in by_domain.values():
+                out.extend(d.values())
+        return out
+
+    def head_parameters(self) -> List[nn.Parameter]:
+        """The Parameters of the personal head, the copies of every domain included."""
+        if "head" in self._domain_params:
+            return [p for d in self._domain_params["head"].values() for p in d.values()]
+        return [p for n, p in self.local_model.named_parameters()
+                if n in self._local_fc_param_names]
+
+    def _apply_constraints(self, model: nn.Module) -> None:
+        """The model constraints (EEGNet max-norm, also on every head copy)."""
+        if not hasattr(model, "apply_constraints"):
+            return
+        heads = self._domain_params.get("head") if model is self.local_model else None
+        if not heads:
+            model.apply_constraints()
+            return
+        current = self._current_unit
+        for params in heads.values():
+            for n, p in params.items():
+                owner, attr = self._owners[n]
+                owner._parameters[attr] = p
+            model.apply_constraints()
+        self._current_unit = None
+        if current is not None:
+            self.use_unit(current)
 
     def _skip_keys(self) -> Set[str]:
         """State-dict keys that a received global state must not overwrite.
@@ -270,26 +495,78 @@ class FLClient:
         self.local_model.load_state_dict(state, strict=False)
 
     def local_state_dict(self) -> Dict[str, torch.Tensor]:
-        """Copy of the keys that stay on the client (personal head, local normalisation),
-        with the statistics of each subject under '@subject/<subject>/<key>'."""
+        """Copy of the keys that stay on the client (personal head, local normalisation).
+
+        Copies kept per domain are saved under '@<level>/<domain>/<key>' (level
+        'subject' or 'group': the statistics of each subject keep their former keys
+        '@subject/<subject>/<key>'), the personal model of Ditto under '@ditto/<key>'.
+        """
         state = self.local_model.state_dict()
-        out = {k: state[k].detach().clone() for k in self._skip_keys() if k in state}
-        for sub, bufs in self._subject_buffers.items():
-            out.update({f"{SUBJECT_KEY}{sub}/{k}": v.clone() for k, v in bufs.items()})
+        swapped_bufs = set(self._bn_buffer_names) if self._domain_buffers else set()
+        out = {k: state[k].detach().clone() for k in self._skip_keys()
+               if k in state and k not in self._swapped and k not in swapped_bufs}
+        for part, by_domain in self._domain_params.items():
+            for d, params in by_domain.items():
+                out.update({f"@{self.levels[part]}/{d}/{n}": p.detach().clone()
+                            for n, p in params.items()})
+        for d, bufs in self._domain_buffers.items():
+            out.update({f"@{self.levels['bn_stats']}/{d}/{k}": v.clone()
+                        for k, v in bufs.items()})
+        if self.personal_model is not None:
+            out.update({f"@ditto/{k}": v.detach().clone()
+                        for k, v in self.personal_model.state_dict().items()})
         return out
 
     def load_local_state(self, local_state: Dict[str, torch.Tensor]) -> None:
-        """Restore keys saved by `local_state_dict`, leaving the shared keys as they are."""
-        state = self.local_model.state_dict()
-        names = {str(s): s for s in self._subject_buffers}
+        """Restore keys saved by `local_state_dict`, leaving the shared keys as they are.
+
+        Copies kept per domain are written in place, so that an optimiser that holds
+        them keeps working."""
+        plain, ditto, per_domain = {}, {}, []
         for k, v in local_state.items():
-            if k.startswith(SUBJECT_KEY):
-                sub, key = k[len(SUBJECT_KEY):].split("/", 1)
-                self._subject_buffers[names[sub]][key] = v.clone()
+            if k.startswith("@ditto/"):
+                ditto[k[len("@ditto/"):]] = v
+            elif k.startswith("@"):
+                level, dom, key = k[1:].split("/", 2)
+                per_domain.append((level, dom, key, v))
             else:
-                state[k] = v.clone()
+                plain[k] = v
+        state = self.local_model.state_dict()
+        state.update({k: v.clone() for k, v in plain.items()})
         self.local_model.load_state_dict(state, strict=True)
-        self._current_subject = None
+        with torch.no_grad():
+            for level, dom, key, v in per_domain:
+                done = False
+                for part, by_domain in self._domain_params.items():
+                    if self.levels[part] != level:
+                        continue
+                    params = {str(d): d for d in by_domain}
+                    if dom in params and key in by_domain[params[dom]]:
+                        by_domain[params[dom]][key].copy_(v)
+                        done = True
+                if not done:
+                    names = {str(d): d for d in self._domain_buffers}
+                    self._domain_buffers[names[dom]][key] = v.clone()
+        if ditto:
+            self.personal_model.load_state_dict(ditto, strict=True)
+        self._current_unit = None
+        if self._unit_data and self.per_unit:
+            self.use_unit(next(iter(self._unit_data)))
+
+    def snapshot(self) -> Dict[str, Dict[str, torch.Tensor]]:
+        """The whole state of the client: the model (without the copies kept per
+        domain) and `local_state_dict`. `restore` puts it back."""
+        state = self.local_model.state_dict()
+        return {"model": {k: v.detach().clone() for k, v in state.items()
+                          if k not in self._swapped},
+                "local": self.local_state_dict()}
+
+    def restore(self, snap: Dict[str, Dict[str, torch.Tensor]]) -> None:
+        """Put back a `snapshot`."""
+        state = self.local_model.state_dict()
+        state.update({k: v.clone() for k, v in snap["model"].items()})
+        self.local_model.load_state_dict(state, strict=True)
+        self.load_local_state(snap["local"])
 
     # ------------------------------------------------------------------ #
     #  Batches, and the statistics of each subject
@@ -299,62 +576,89 @@ class FLClient:
         bufs = dict(self.local_model.named_buffers())
         return {k: bufs[k].detach().clone() for k in sorted(self._bn_buffer_names)}
 
-    def use_subject(self, sub) -> None:
-        """Load the running statistics of subject `sub` into the model."""
-        if sub == self._current_subject:
-            return
-        bufs = dict(self.local_model.named_buffers())
-        with torch.no_grad():
-            for k, v in self._subject_buffers[sub].items():
-                bufs[k].copy_(v)
-        self._current_subject = sub
-
-    def keep_subject(self, sub) -> None:
-        """Store the running statistics of the model as those of subject `sub`."""
-        self._subject_buffers[sub] = self._buffers()
-
-    def batches(self, split: str):
+    def batches(self, split: str, batch_size: Optional[int] = None):
         """(inputs, labels) of `split` ('train', 'val' or 'test'): the DataLoader of the
-        split, or with per-subject statistics the batches of each subject in a fixed
-        order, its statistics loaded first."""
+        split, or with parts kept per unit the batches of each unit in a fixed order,
+        its copies loaded first. `batch_size`: evaluation batches of exactly that many
+        trials (a last batch of one trial joins the one before), in place of the
+        loaders' batches."""
         loaders = {'train': self.train_loader, 'val': self.val_loader,
                    'test': self.test_loader}
         if split not in loaders:
             raise ValueError(f"Unknown split {split!r} (expected train/val/test)")
-        if not self.per_subject:                 # (the training loader shuffles)
-            yield from loaders[split]
+        if not self.per_unit:                    # (the training loader shuffles)
+            if not self.route_head:
+                if batch_size is None:
+                    yield from loaders[split]
+                else:
+                    yield from _fixed_batches(loaders[split].dataset, batch_size)
+                return
+            ds = loaders[split].dataset
+            yield from self._routed(
+                make_loader(ds, int(self.config.batch_size), shuffle=False)
+                if batch_size is None else _fixed_batches(ds, batch_size),
+                self._split_subjects[split])
             return
         bs = int(self.config.batch_size)
-        for sub, data in self._subject_data.items():
-            self.use_subject(sub)
-            yield from make_loader(data[split], bs, shuffle=False)
+        for unit, data in self._unit_data.items():
+            self.use_unit(unit)
+            batches = (make_loader(data[split], bs, shuffle=False) if batch_size is None
+                       else _fixed_batches(data[split], batch_size))
+            if self.route_head:
+                yield from self._routed(batches, data[f"{split}_subjects"])
+            else:
+                yield from batches
+
+    def _routed(self, batches, subjects):
+        """The batches of an unshuffled split, `_route` set to the head copy of each of
+        their trials before each one is yielded (`subjects`: the subject of each trial
+        of the split, in order)."""
+        start = 0
+        try:
+            for x, y in batches:
+                self._route = self._ids(subjects[start:start + len(y)])
+                start += len(y)
+                yield x, y
+        finally:
+            self._route = None
 
     def train_steps(self):
-        """The steps of one training epoch, each a list of (subject, inputs, labels).
+        """The steps of one training epoch, each a list of (unit, inputs, labels).
 
-        Without per-subject statistics, one part per step: a batch of the shuffled
-        training DataLoader (subject None). With them (module docstring), each
-        subject's trials are shuffled and cut into runs of b trials, a last run shorter
-        than min(SUB_MIN, b) joining the one before, with
-        b = max(min(SUB_MIN, B), round(B / s)) for s subjects. The epoch is a series of
-        passes: each pass takes one run of every subject with runs left, in random
-        order, and splits them into balanced steps of about D = max(1, round(B / b))
-        subjects. A step thus holds about B trials of distinct subjects, and each trial
-        is seen once per epoch. A subject with fewer than two training trials is left
-        out (a batch norm needs two matrices).
+        Without parts kept per unit, one part per step: a batch of the shuffled
+        training DataLoader (unit None). With them (module docstring), each unit's
+        trials (a unit is a subject, or a group of subjects) are shuffled and cut into
+        runs of b trials, a last run shorter than min(SUB_MIN, b) joining the one
+        before, with b = max(min(SUB_MIN, B), round(B / s)) for s units. The epoch is a
+        series of passes: each pass takes one run of every unit with runs left, in
+        random order, and splits them into balanced steps of about
+        D = max(1, round(B / b)) units. A step thus holds about B trials of distinct
+        units, and each trial is seen once per epoch. With a batch norm, a unit with
+        fewer than two training trials is left out (batch statistics need two).
         """
-        if not self.per_subject:
-            for x, y in self.train_loader:
-                yield [(None, x, y)]
+        if not self.per_unit:
+            if not self.route_head:
+                for x, y in self.train_loader:
+                    yield [(None, x, y)]
+                return
+            # Mixed batches, each trial routed to its head copy: the trials of the
+            # shuffled loader carry their position.
+            ds = self.train_loader.dataset
+            loader = make_loader(_Indexed(ds), int(self.config.batch_size), shuffle=True,
+                                 avoid_single_batch=self.config.has_batch_norm())
+            subjects = self._split_subjects["train"]
+            for x, y, i in loader:
+                yield [(None, x, y, self._ids(subjects[i.numpy()]))]
             return
         from torch.utils.data import default_collate
-        subs = [s for s, d in self._subject_data.items() if len(d['train']) >= 2]
+        smallest = 2 if self.config.has_batch_norm() else 1
+        subs = [s for s, d in self._unit_data.items() if len(d['train']) >= smallest]
         B = int(self.config.batch_size)
         b = max(min(SUB_MIN, B), round(B / max(1, len(subs))))
         D = max(1, round(B / b))
         runs = {}
         for s in subs:
-            order = torch.randperm(len(self._subject_data[s]['train'])).tolist()
+            order = torch.randperm(len(self._unit_data[s]['train'])).tolist()
             cut = [order[i:i + b] for i in range(0, len(order), b)]
             if len(cut) > 1 and len(cut[-1]) < min(SUB_MIN, b):
                 tail = cut.pop()
@@ -369,34 +673,44 @@ class FLClient:
             for group in (left[i::n_steps] for i in range(n_steps)):
                 step = []
                 for s in group:
-                    ds = self._subject_data[s]['train']
-                    x, y = default_collate([ds[j] for j in runs[s].pop(0)])
-                    step.append((s, x, y))
+                    ds = self._unit_data[s]['train']
+                    run = runs[s].pop(0)
+                    x, y = default_collate([ds[j] for j in run])
+                    if self.route_head:
+                        of = self._unit_data[s]["train_subjects"][run]
+                        step.append((s, x, y, self._ids(of)))
+                    else:
+                        step.append((s, x, y))
                 yield step
 
     def recalibrate_subjects(self, device) -> None:
-        """Exact running statistics of each subject on its own training trials
-        (rfl/models/bn_recalibration.py)."""
-        from torch.utils.data import DataLoader
+        """Exact running statistics of each statistics domain (a subject, or a group)
+        on its own training trials (rfl/models/bn_recalibration.py)."""
+        from torch.utils.data import ConcatDataset, DataLoader
 
         from rfl.models.bn_recalibration import recalibrate
-        for sub, data in self._subject_data.items():
-            if len(data['train']) < 2:             # never trained (train_steps)
+        level = self.levels["bn_stats"]
+        for dom in list(self._domain_buffers):
+            units = [u for u in self._units_of_domain(level, dom)
+                     if len(self._unit_data[u]['train']) >= 2]    # trained (train_steps)
+            if not units:
                 continue
-            self.use_subject(sub)
-            recalibrate(self.local_model, DataLoader(data['train'], batch_size=256), device)
-            self.keep_subject(sub)
+            self.use_unit(units[0])
+            data = ConcatDataset([self._unit_data[u]['train'] for u in units])
+            recalibrate(self.local_model, DataLoader(data, batch_size=256), device)
+            self.keep_unit(units[0])
+        self._current_unit = None
 
     def norm_states(self) -> List[Tuple[Dict[str, torch.Tensor], float]]:
         """(state dict, share) of each normalisation domain of the client: the model,
-        or one per subject with its statistics and its share of the training trials."""
-        if not self.per_subject:
+        or one per unit with its copies and its share of the training trials."""
+        if not self.per_unit:
             return [(self.local_model.state_dict(), 1.0)]
         out = []
-        for sub, data in self._subject_data.items():
+        for unit, data in self._unit_data.items():
             if len(data['train']) < 2:             # never trained (train_steps)
                 continue
-            self.use_subject(sub)
+            self.use_unit(unit)
             out.append(({k: v.clone() for k, v in self.local_model.state_dict().items()},
                         len(data['train']) / max(1, self.n_samples)))
         return out
@@ -460,71 +774,83 @@ class FLClient:
             raise RuntimeError("Data not prepared. Call prepare_data_from_splits() first.")
 
         model = self.local_model
+        config = self.config
 
+        # Ditto: the personal model trains first, towards the received global model.
+        if self.personal_model is not None:
+            self._train_personal(criterion, learning_rate)
+
+        params = self.trainable_parameters()
         # If nothing is trainable, backward() would fail and train() would still update
         # BatchNorm statistics, so the round runs in eval mode, forward only.
-        trainable = any(p.requires_grad for p in model.parameters())
+        trainable = any(p.requires_grad for p in params)
         model.train() if trainable else model.eval()
 
         from rfl.training.optim import make_optimizer
-        if bool(getattr(self.config, "fl_local_only", False)):
-            # Local-only training is plain training on the client's data: the optimiser
-            # state (Adam moments, SGD momentum) carries over from round to round, as in
-            # the centralised loop. Only the learning rate follows the schedule.
+        if (bool(getattr(config, "fl_local_only", False))
+                or bool(getattr(config, "fl_pooled", False))):
+            # Local-only training is plain training on the client's data, and so is the
+            # single client of a pooled run: the optimiser state (Adam moments, SGD
+            # momentum) carries over from round to round, as in the centralised loop.
+            # Only the learning rate follows the schedule.
             if self._optimizer is None:
-                self._optimizer = make_optimizer(model.parameters(), self.config,
-                                                 learning_rate)
+                self._optimizer = make_optimizer(params, config, learning_rate)
             optimizer = self._optimizer
             for group in optimizer.param_groups:
                 group["lr"] = learning_rate
         else:
             # Federated rounds: each round starts from the received global model with a
             # new optimiser, as in FedAvg.
-            optimizer = make_optimizer(model.parameters(), self.config, learning_rate)
+            optimizer = make_optimizer(params, config, learning_rate)
+
+        # FedRep: head epochs with the trunk frozen, then trunk epochs with the head
+        # frozen, with the one optimiser of the round (Collins et al., 2021, code of
+        # the paper). Otherwise one phase where everything trains.
+        head_epochs = int(getattr(config, "fl_fedrep_head_epochs", 0) or 0)
+        if head_epochs and trainable:
+            head_ids = {id(p) for p in self.head_parameters()}
+            phases = [(head_epochs, lambda p: id(p) in head_ids),
+                      (n_epochs, lambda p: id(p) not in head_ids)]
+        else:
+            phases = [(n_epochs, None)]
+        rho = float(getattr(config, "fl_sam_rho", 0.0) or 0.0)
 
         total_loss = 0.0
         total_correct = 0
         total_samples = 0
 
-        for epoch in range(n_epochs):
-            steps = (self.train_steps() if trainable else
-                     ([(None, x, y)] for x, y in self.batches('train')))
-            if verbose:
-                steps = tqdm(steps, leave=False, disable=None,       # off in job logs
-                             desc=f"Client {self.client_id} epoch {epoch + 1}/{n_epochs}")
+        flags = [(p, p.requires_grad) for p in params]
+        try:
+            for phase_epochs, selected in phases:
+                if selected is not None:
+                    for p, flag in flags:
+                        p.requires_grad_(flag and selected(p))
+                for epoch in range(phase_epochs):
+                    steps = (self.train_steps() if trainable else
+                             ([(None, x, y, self._route)] for x, y in self.batches('train')))
+                    if verbose:
+                        steps = tqdm(steps, leave=False, disable=None,   # off in job logs
+                                     desc=f"Client {self.client_id} epoch "
+                                          f"{epoch + 1}/{phase_epochs}")
 
-            for parts in steps:
-                optimizer.zero_grad(set_to_none=True)
-                n_step = sum(int(y.size(0)) for _, _, y in parts)
-                for sub, inputs, labels in parts:
-                    if sub is not None:
-                        self.use_subject(sub)
-                    inputs = inputs.to(self.device, non_blocking=True)
-                    labels = labels.to(self.device, non_blocking=True)
-                    if trainable:
-                        outputs = model(inputs)
-                        loss = criterion(outputs, labels)
-                        # The gradient of the mean loss of the whole step.
-                        (loss if len(parts) == 1
-                         else loss * (labels.size(0) / n_step)).backward()
-                    else:
-                        # Forward only, so that training metrics are still reported.
-                        with torch.no_grad():
-                            outputs = model(inputs)
-                            loss = criterion(outputs, labels)
-                    if sub is not None:
-                        self.keep_subject(sub)
-                    bs = labels.size(0)
-                    total_correct += int(outputs.argmax(1).eq(labels).sum())
-                    total_samples += bs
-                    total_loss += float(loss.detach()) * bs
-                if trainable:
-                    optimizer.step()
+                    for parts in steps:
+                        optimizer.zero_grad(set_to_none=True)
+                        loss_sum, correct, n = self._step_loss(parts, criterion, trainable)
+                        total_correct += correct
+                        total_samples += n
+                        total_loss += loss_sum
+                        if trainable:
+                            if rho > 0:
+                                self._sam_second_pass(parts, criterion, params, rho)
+                            optimizer.step()
 
-                if apply_constraints and hasattr(model, 'apply_constraints'):
-                    model.apply_constraints()
-                if hasattr(model, 'project_stiefel'):
-                    model.project_stiefel()
+                        if apply_constraints:
+                            self._apply_constraints(model)
+                        if hasattr(model, 'project_stiefel'):
+                            model.project_stiefel()
+        finally:
+            for p, flag in flags:
+                p.requires_grad_(flag)
 
         metrics = {
             'train_loss': total_loss / total_samples if total_samples else 0.0,
@@ -533,6 +859,120 @@ class FLClient:
         }
 
         return self.upload_state(), metrics
+
+    def _step_loss(self, parts, criterion: nn.Module, trainable: bool,
+                   model: Optional[nn.Module] = None, keep: bool = True,
+                   extra=None) -> Tuple[float, int, int]:
+        """Forward (and backward when `trainable`) of one step, part by part: the
+        gradient of the mean loss of the whole step. `extra(model)` adds a term to the
+        loss of the step (Ditto). Returns (sum of the losses, correct, trials)."""
+        model = self.local_model if model is None else model
+        n_step = sum(int(part[2].size(0)) for part in parts)
+        loss_sum, correct = 0.0, 0
+        for part in parts:
+            unit, inputs, labels = part[:3]
+            if unit is not None:
+                self.use_unit(unit)
+            # A part (unit, x, y, ids): each trial through the head copy ids[i].
+            self._route = part[3] if len(part) > 3 else None
+            inputs = inputs.to(self.device, non_blocking=True)
+            labels = labels.to(self.device, non_blocking=True)
+            if trainable:
+                outputs = model(inputs)
+                loss = criterion(outputs, labels)
+                # The gradient of the mean loss of the whole step.
+                (loss if len(parts) == 1
+                 else loss * (labels.size(0) / n_step)).backward()
+            else:
+                # Forward only, so that training metrics are still reported.
+                with torch.no_grad():
+                    outputs = model(inputs)
+                    loss = criterion(outputs, labels)
+            if unit is not None and keep:
+                self.keep_unit(unit)
+            correct += int(outputs.argmax(1).eq(labels).sum())
+            loss_sum += float(loss.detach()) * labels.size(0)
+        self._route = None
+        if trainable and extra is not None:
+            extra(model).backward()
+        return loss_sum, correct, n_step
+
+    def _sam_second_pass(self, parts, criterion: nn.Module, params, rho: float,
+                         model: Optional[nn.Module] = None) -> None:
+        """SAM (Foret et al., 2021, as in the code of FedBS): move every parameter
+        with a gradient by rho g / ||g|| (g the gradient of the step, over all of
+        them), recompute the gradient of the step there, and move back. The optimiser
+        then steps from the original point with that gradient. The second forward
+        leaves the running statistics as the first one left them."""
+        model = self.local_model if model is None else model
+        with_grad = [p for p in params if p.grad is not None]
+        if not with_grad:
+            return
+        with torch.no_grad():
+            norm = torch.norm(torch.stack([torch.norm(p.grad, p=2) for p in with_grad]),
+                              p=2) + 1e-16
+            eps = [p.grad * (rho / norm) for p in with_grad]
+            for p, e in zip(with_grad, eps):
+                p.add_(e)
+            saved = {k: b.detach().clone() for k, b in model.named_buffers()}
+        for p in params:
+            p.grad = None
+        self._step_loss(parts, criterion, True, model=model, keep=False)
+        with torch.no_grad():
+            for p, e in zip(with_grad, eps):
+                p.sub_(e)
+            for k, b in model.named_buffers():
+                b.copy_(saved[k])
+        self._current_unit = None
+
+    # ------------------------------------------------------------------ #
+    #  Ditto
+    # ------------------------------------------------------------------ #
+    def _train_personal(self, criterion: nn.Module, learning_rate: float) -> None:
+        """One round of the personal model of Ditto (Li et al., 2021, Algorithm 1):
+        fl_ditto_epochs epochs (None: fl_local_epochs) on the client's loss plus
+        lambda / 2 ||v - w||^2, w the received global model, over the keys the server
+        aggregates. The optimiser keeps its state from round to round. SPDNet: the
+        polar projection after each step, as for the global model."""
+        from rfl.training.optim import make_optimizer
+        v = self.personal_model
+        lam = float(self.config.fl_ditto_lambda)
+        skip = self._skip_keys()
+        w = {n: p.detach().clone() for n, p in self.local_model.named_parameters()
+             if n not in skip}
+        pairs = [(p, w[n]) for n, p in v.named_parameters() if n in w and p.requires_grad]
+
+        def prox(model):
+            return 0.5 * lam * sum(((p - g) ** 2).sum() for p, g in pairs)
+
+        params = [p for p in v.parameters() if p.requires_grad]
+        if not params:
+            return
+        if self._personal_optimizer is None:
+            self._personal_optimizer = make_optimizer(params, self.config, learning_rate)
+        opt = self._personal_optimizer
+        for group in opt.param_groups:
+            group["lr"] = learning_rate
+        v.train()
+        epochs = self.config.fl_ditto_epochs or self.config.fl_local_epochs
+        for _ in range(int(epochs)):
+            for x, y in self.train_loader:
+                opt.zero_grad(set_to_none=True)
+                self._step_loss([(None, x, y)], criterion, True, model=v, extra=prox)
+                opt.step()
+                self._apply_constraints(v)
+                if hasattr(v, "project_stiefel"):
+                    v.project_stiefel()
+
+    def evaluate_personal_model(self, criterion: nn.Module,
+                                splits: Sequence[str] = ("val", "test")
+                                ) -> Dict[str, Dict[str, Any]]:
+        """Evaluate the personal model of Ditto (arguments of `evaluate_local_model`)."""
+        main, self.local_model = self.local_model, self.personal_model
+        try:
+            return self.evaluate_local_model(criterion, splits)
+        finally:
+            self.local_model = main
 
     # ------------------------------------------------------------------ #
     #  Evaluation of the aggregated model
@@ -576,7 +1016,36 @@ class FLClient:
         if self.local_model is None:
             raise RuntimeError("Local model not set. Call set_model() first.")
         self.local_model.eval()
+        batch_stats = getattr(self.config, "fl_bn_eval_stats", "running") == "batch"
+        bs = int(self.config.fl_bn_eval_batch_size) if batch_stats else None
+        with (self._batch_statistics() if batch_stats else contextlib.nullcontext()):
+            return self._evaluate(criterion, splits, bs)
 
+    @contextlib.contextmanager
+    def _batch_statistics(self):
+        """The batch norms of the local model normalise each batch with its own
+        statistics (FedBS), and the running statistics are left as they were."""
+        from torch.nn.modules.batchnorm import _BatchNorm
+
+        from rfl.models.bn_recalibration import _is_spd_bn
+        model = self.local_model
+        layers = [m for m in model.modules() if isinstance(m, _BatchNorm) or _is_spd_bn(m)]
+        modes = [(m, m.training) for m in layers]
+        saved = {k: b.detach().clone() for k, b in model.named_buffers()}
+        for m in layers:
+            m.train()
+        try:
+            yield
+        finally:
+            for m, mode in modes:
+                m.train(mode)
+            with torch.no_grad():
+                for k, b in model.named_buffers():
+                    b.copy_(saved[k])
+            self._current_unit = None
+
+    def _evaluate(self, criterion: nn.Module, splits: Sequence[str],
+                  batch_size: Optional[int]) -> Dict[str, Dict[str, Any]]:
         out: Dict[str, Dict[str, Any]] = {}
 
         for split in splits:
@@ -587,7 +1056,7 @@ class FLClient:
             labels_all: List[int] = []
 
             with torch.no_grad():
-                for inputs, labels in self.batches(split):
+                for inputs, labels in self.batches(split, batch_size):
                     inputs = inputs.to(self.device, non_blocking=True)
                     labels = labels.to(self.device, non_blocking=True)
 
@@ -611,3 +1080,30 @@ class FLClient:
                 'labels': labels_all,
             }
         return out
+
+
+def _fixed_batches(dataset, batch_size: int):
+    """Batches of `batch_size` consecutive items of `dataset`, the last one joining the
+    one before when it would hold a single item (no batch statistics on one trial)."""
+    from torch.utils.data import default_collate
+    n = len(dataset)
+    starts = list(range(0, n, int(batch_size)))
+    if len(starts) > 1 and n - starts[-1] == 1:
+        starts.pop()
+    for i, st in enumerate(starts):
+        end = starts[i + 1] if i + 1 < len(starts) else n
+        yield default_collate([dataset[j] for j in range(st, end)])
+
+
+class _Indexed(torch.utils.data.Dataset):
+    """`dataset` whose items also carry their position: (x, y, i)."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    def __getitem__(self, i):
+        x, y = self.dataset[i]
+        return x, y, i

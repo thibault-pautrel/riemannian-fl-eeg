@@ -18,6 +18,11 @@ with every federated arm of the same seed. Two modes:
              pooled model refitted with its N trials, and a model of its N trials alone
              (target_metrics).
 
+With --classifier mdm, each client classifies by minimum distance to the Riemannian
+class means of its training covariances (MDM, Barachant et al., 2012; pyRiemann),
+instead of tangent space + logistic regression (local mode only, no hyperparameter;
+model 'mdm' in the result tables).
+
 The inverse regularisation C is chosen on the validation accuracy of the reduced clients
 (all clients without reduction), or of the validation subjects (--val-subjects, each
 re-centred on its own trials), from --C-grid, and reported in fl_results.json in the
@@ -70,6 +75,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     g = p.add_argument_group("baseline")
     g.add_argument("--mode", default="local", choices=["local", "pooled", "xsubj"],
                    help="'xsubj' needs --target-subjects and --target-ns.")
+    g.add_argument("--classifier", default="lr", choices=["lr", "mdm"],
+                   help="Tangent space + logistic regression, or minimum distance to "
+                        "the Riemannian class means (MDM, local mode only).")
     from rfl.experiments.cross_subject import C_GRID
     g.add_argument("--C-grid", default=",".join(f"{c:g}" for c in C_GRID),
                    help="Inverse regularisations tried; the best on validation is kept.")
@@ -156,6 +164,28 @@ def fit_and_score(feats: List[Dict[str, tuple]], mode: str, C: float) -> List[Di
     return out
 
 
+def mdm_scores(clients_data: List[Dict[str, tuple]]) -> List[Dict[str, Any]]:
+    """Per client: MDM fitted on its trace-normalised training covariances, scored on
+    its validation and test covariances (the rows of `fit_and_score`)."""
+    from pyriemann.classification import MDM
+    out = []
+    for d in clients_data:
+        Xtr, ytr = d["train"]
+        clf = (MDM(metric="riemann").fit(_trace_normalise(Xtr), ytr)
+               if len(np.unique(ytr)) > 1 else None)
+        row = {}
+        for s in ("val", "test"):
+            X, y = d[s]
+            if not len(y):
+                row[s], row[f"{s}_pred"] = float("nan"), np.zeros(0, dtype=int)
+                continue
+            pred = (np.full(len(y), int(ytr[0])) if clf is None
+                    else clf.predict(_trace_normalise(X)))
+            row[s], row[f"{s}_pred"] = float((pred == y).mean()), np.asarray(pred)
+        out.append(row)
+    return out
+
+
 def _metrics(feats, scores) -> Dict[str, Any]:
     from sklearn.metrics import f1_score
     out: Dict[str, Any] = {}
@@ -201,6 +231,8 @@ def _parse(argv=None):
                 "--train-trials-per-class would reduce the sources")
     if args.mode == "xsubj" and args.synthetic_clients:
         p.error("--mode xsubj needs a real dataset (--dataset)")
+    if args.classifier == "mdm" and args.mode != "local":
+        p.error("--classifier mdm is a local baseline: use --mode local")
     return p, args, C_grid
 
 
@@ -243,6 +275,8 @@ def main(argv=None) -> Dict[str, Any]:
         clients, targets, held = create_fl_clients_and_targets(
             args.dataset, args.subjects, 1, config, device, verbose=True)
     data = [_client_arrays(c) for c in clients]
+    if args.classifier == "mdm":
+        return _mdm_main(args, config, clients, data)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         feats = tangent_features(data)
@@ -303,6 +337,39 @@ def main(argv=None) -> Dict[str, Any]:
         json.dump(results, f, indent=2)
     print(f"[tslr] {args.mode}: C={best:g}  val (reduced clients) {tried[best][0]:.4f}  "
           f"test {final['global_test_acc']:.4f} (pooled), "
+          f"{final['avg_test_acc']:.4f} (client mean)")
+    return results
+
+
+def _mdm_main(args, config, clients, data) -> Dict[str, Any]:
+    """The MDM baseline (--classifier mdm): nothing to choose on validation."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        scores = mdm_scores(data)
+    final = _metrics(data, scores)
+    cfg = config.to_dict()
+    cfg.update(model_type="mdm", tslr_mode="local")
+    results = {
+        "config": cfg,
+        "fl_info": {"n_clients": len(clients),
+                    "client_subjects": [c.subjects for c in clients],
+                    "client_train_samples": [len(d["train"][1]) for d in data],
+                    "client_val_samples": [len(d["val"][1]) for d in data],
+                    "train_trials_per_class": config.train_trials_per_class,
+                    "reduced_clients": [c.client_id for c in clients if c.reduced],
+                    "target_subjects": []},
+        "personalisation": "local",
+        "report_rule": "last",
+        "final_metrics": final,
+        "last_round_metrics": final,
+        "personalized_metrics": None,
+        "round_history": {},
+        "target_metrics": None,
+        "tslr": {"mode": "local", "classifier": "mdm"},
+    }
+    with open(os.path.join(args.save_dir, "fl_results.json"), "w") as f:
+        json.dump(results, f, indent=2)
+    print(f"[mdm] local: test {final['global_test_acc']:.4f} (pooled), "
           f"{final['avg_test_acc']:.4f} (client mean)")
     return results
 

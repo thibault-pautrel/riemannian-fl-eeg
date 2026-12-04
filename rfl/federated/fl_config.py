@@ -130,6 +130,51 @@ class FLConfig(ExperimentConfig):
     # and is evaluated on its own model. A baseline, never combined with DP.
     fl_local_only: bool = False
 
+    # Scopes of the head and of the batch norm (rfl/federated/domains.py):
+    #   'shared'   aggregated by the server
+    #   'client'   one copy per client (head: FedPer, the same as fl_local_fc; batch
+    #              norm: FedBN, the same as fl_fedbn)
+    #   'subject'  one copy per subject of a client (clients of several subjects, or
+    #              fl_pooled). The batch norm keeps its parameters and its statistics
+    #              per subject (fl_bn_per_subject keeps the statistics only).
+    # None follows fl_local_fc and fl_fedbn.
+    fl_head_scope: str | None = None
+    fl_bn_scope: str | None = None
+
+    # Centralised training with the scopes above: every source subject in one client,
+    # trained as one model with an optimiser that keeps its state across rounds (a
+    # round is then an epoch). The groups of fl_subjects_per_client consecutive
+    # subjects, the clients of the federated counterpart, stay as groups: scope
+    # 'client' is one copy per group, 'subject' one per subject. The centralised model
+    # with one head per client (or subject) is thus capacity-matched to FedPer.
+    fl_pooled: bool = False
+
+    # FedRep (Collins et al., ICML 2021): in each round a client first trains its
+    # personal head for this many epochs with the trunk frozen, then the trunk for
+    # fl_local_epochs with the head frozen (one optimiser per round, as in the code of
+    # the paper). 0: FedPer (head and trunk trained together). Needs a personal head.
+    fl_fedrep_head_epochs: int = 0
+
+    # Sharpness-aware minimisation of the local steps (Foret et al., ICLR 2021), with
+    # radius rho: each step takes the gradient at w + rho g / ||g||, then steps from w.
+    # 0: off. FedBS (Jia et al., IEEE TNSRE 2024) is SAM with rho = 0.1, FedBN and
+    # batch statistics at evaluation (--fedbs).
+    fl_sam_rho: float = 0.0
+    # Statistics of the batch norms at evaluation: 'running' (the running statistics)
+    # or 'batch' (the statistics of each evaluation batch of fl_bn_eval_batch_size
+    # trials of one client, or of one subject with per-subject scopes, as in FedBS,
+    # whose test batches hold 8 trials).
+    fl_bn_eval_stats: str = 'running'
+    fl_bn_eval_batch_size: int = 8
+
+    # Ditto (Li et al., ICML 2021): each client also keeps a personal model v, trained
+    # each round for fl_ditto_epochs (None: fl_local_epochs) on its loss plus
+    # lambda / 2 ||v - w||^2, w the received global model (the aggregated keys), with an
+    # optimiser that keeps its state. The global model is trained as without Ditto.
+    # The personal models are evaluated. None: off.
+    fl_ditto_lambda: float | None = None
+    fl_ditto_epochs: int | None = None
+
     # Post-training head re-fit (personalisation by fine-tuning). After the last round,
     # each client fits its head on its own training records, with the rest of the model
     # frozen, starting from the head of the reported model (the global head, or its
@@ -252,6 +297,7 @@ class FLConfig(ExperimentConfig):
 
     def _validate_fl(self):
         """Check the federated and DP settings. Some fields are adjusted in place."""
+        self._validate_scopes()
         if self.fl_rounds < 1:
             raise ValueError("fl_rounds must be at least 1")
         if self.fl_local_epochs < 1:
@@ -290,9 +336,8 @@ class FLConfig(ExperimentConfig):
                 ("subject clients (--client-partition subject)",
                  self.fl_client_partition != 'subject'),
                 ("a real dataset", bool(self.data_path)),
-                ("several subjects per client", self.fl_subjects_per_client < 2),
-                ("federated training (the local-only selection keeps one state per "
-                 "client)", self.fl_local_only),
+                ("several subjects per client (or fl_pooled)",
+                 self.fl_subjects_per_client < 2 and not self.fl_pooled),
                 ("no head re-fit", bool(self.fl_head_refit_epochs.strip())),
                 ("no record-level DP", self.dp_enabled and self.dp_level == 'record'))
                 if bad]
@@ -467,6 +512,118 @@ class FLConfig(ExperimentConfig):
                              "split ties the trials of each client to the data of the "
                              "others (one client's labels move the others' splits)")
 
+    def _validate_scopes(self):
+        """Scopes of the head and batch norm, pooled training, FedRep, SAM, Ditto
+        (rfl/federated/domains.py). Syncs fl_local_fc and fl_fedbn with the scopes."""
+        from rfl.federated.domains import SCOPES, personal_levels
+        for name in ("fl_head_scope", "fl_bn_scope"):
+            v = getattr(self, name)
+            if v is not None and v not in SCOPES:
+                raise ValueError(f"{name} must be one of {SCOPES}, got {v!r}")
+        record_dp = self.dp_enabled and self.dp_level == 'record'
+        if self.fl_head_scope is not None:
+            if self.fl_head_scope == 'shared' and self.fl_local_fc:
+                raise ValueError("fl_head_scope='shared' contradicts fl_local_fc")
+            self.fl_local_fc = self.fl_head_scope != 'shared'
+        if self.fl_bn_scope is not None and not self.has_batch_norm():
+            raise ValueError("fl_bn_scope needs a batch norm (--use-batch-norm, or "
+                             "--eegnet-norm-type batch)")
+        if self.fl_pooled:
+            # One client: its batch norm is the shared one, and FedBN keeps the copies
+            # of groups and subjects out of the (identity) aggregation.
+            self.fl_fedbn = True
+        elif self.fl_bn_scope is not None:
+            self.fl_fedbn = self.fl_bn_scope != 'shared'
+        below = 'subject' in (self.fl_head_scope, self.fl_bn_scope)
+        if below or self.fl_pooled:
+            why = [w for w, bad in (
+                ("subject clients (--client-partition subject)",
+                 self.fl_client_partition != 'subject'),
+                ("a real dataset (the subject of each trial)", bool(self.data_path)),
+                ("no record-level DP", record_dp),
+                ("no head re-fit", bool(self.fl_head_refit_epochs.strip())))
+                if bad]
+            if below and not self.fl_pooled and self.fl_subjects_per_client < 2:
+                why.append("clients of several subjects (one subject: scope 'client')")
+            if why:
+                raise ValueError("scope 'subject' and fl_pooled need " + ", ".join(why))
+        if self.fl_pooled:
+            why = [w for w, bad in (
+                ("no --local-only", self.fl_local_only),
+                ("full participation", self.fl_client_fraction < 1.0),
+                ("no DP", self.dp_enabled),
+                ("no FedRep or Ditto", bool(self.fl_fedrep_head_epochs)
+                 or self.fl_ditto_lambda is not None),
+                ("a personal head that trains", self.fl_local_head_mode != 'train'))
+                if bad]
+            if why:
+                raise ValueError("fl_pooled needs " + ", ".join(why))
+        levels = personal_levels(self)
+        below_client = any(levels.values())
+        if below_client and self.fl_local_head_mode == 'frozen':
+            raise ValueError("a frozen personal head is re-fitted after training: keep "
+                             "it per client (no scope 'subject', no fl_pooled)")
+        # FedRep.
+        if self.fl_fedrep_head_epochs < 0:
+            raise ValueError("fl_fedrep_head_epochs must be non-negative")
+        if self.fl_fedrep_head_epochs:
+            why = [w for w, bad in (
+                ("a personal head (--local-fc or --head-scope client/subject)",
+                 not self.fl_local_fc),
+                ("a head that trains (--local-head-mode train)",
+                 self.fl_local_head_mode != 'train'),
+                ("a trunk that trains (no --freeze-trunk)", self.freeze_trunk),
+                ("federated training (no --local-only)", self.fl_local_only),
+                ("no record-level DP", record_dp))
+                if bad]
+            if why:
+                raise ValueError("FedRep (fl_fedrep_head_epochs) needs " + ", ".join(why))
+        # SAM and evaluation statistics (FedBS).
+        if not self.fl_sam_rho >= 0:
+            raise ValueError("fl_sam_rho must be non-negative")
+        if self.fl_sam_rho and record_dp:
+            raise ValueError("SAM (fl_sam_rho) and record-level DP: the private step "
+                             "is the DP-RFedProj step")
+        if self.fl_bn_eval_stats not in ('running', 'batch'):
+            raise ValueError("fl_bn_eval_stats must be 'running' or 'batch', got "
+                             f"{self.fl_bn_eval_stats!r}")
+        if self.fl_bn_eval_batch_size < 2:
+            raise ValueError("fl_bn_eval_batch_size must be at least 2")
+        if self.fl_bn_eval_stats == 'batch':
+            why = [w for w, bad in (
+                ("a batch norm", not self.has_batch_norm()),
+                ("no target subjects (a new subject adapts its statistics: "
+                 "--target-ns)", bool(self.target_subjects)),
+                ("no --bn-recalibrate (no running statistics are used)",
+                 bool(self.spdnet_bn_recalibrate)),
+                ("no head re-fit", bool(self.fl_head_refit_epochs.strip())),
+                ("no Ditto", self.fl_ditto_lambda is not None))
+                if bad]
+            if why:
+                raise ValueError("fl_bn_eval_stats='batch' needs " + ", ".join(why))
+        # Ditto.
+        if self.fl_ditto_lambda is not None:
+            if not self.fl_ditto_lambda >= 0:
+                raise ValueError("fl_ditto_lambda must be non-negative")
+            if self.fl_ditto_epochs is not None and self.fl_ditto_epochs < 1:
+                raise ValueError("fl_ditto_epochs must be at least 1")
+            why = [w for w, bad in (
+                ("a shared head (Ditto personalises the whole model)", self.fl_local_fc),
+                ("federated training (no --local-only)", self.fl_local_only),
+                ("one model per client (no scope 'subject', no --bn-per-subject)",
+                 below_client),
+                ("no DP", self.dp_enabled),
+                ("no target subjects", bool(self.target_subjects)),
+                ("no head re-fit", bool(self.fl_head_refit_epochs.strip())),
+                ("no --freeze-trunk", self.freeze_trunk),
+                ("no --bn-recalibrate", bool(self.spdnet_bn_recalibrate)),
+                ("no SAM", bool(self.fl_sam_rho)))
+                if bad]
+            if why:
+                raise ValueError("Ditto (fl_ditto_lambda) needs " + ", ".join(why))
+        elif self.fl_ditto_epochs is not None:
+            raise ValueError("fl_ditto_epochs acts with fl_ditto_lambda")
+
     def _validate_personalisation(self):
         """Check the personalisation settings (fl_local_fc, fl_local_only, re-fit)."""
         if self.fl_local_head_mode not in ('train', 'frozen'):
@@ -514,15 +671,30 @@ class FLConfig(ExperimentConfig):
         """Short name of the personalisation scheme, as used in the result tables.
 
         'shared' (trunk and head), 'fedper' (local head trained during the rounds),
-        'fedper_frozen' (local head pinned during the rounds) or 'local' (nothing
-        shared), with '_rnd' when the trunk is frozen and '+refit' with a head re-fit.
+        'fedrep' (local head, trained apart from the trunk), 'fedper_frozen' (local
+        head pinned during the rounds), 'ditto' (personal models), 'local' (nothing
+        shared) or 'central' (fl_pooled), with '_hsubject' for one head per subject
+        ('_hclient' per client in a pooled run), '_rnd' when the trunk is frozen and
+        '+refit' with a head re-fit.
         """
-        if self.fl_local_only:
+        from rfl.federated.domains import head_scope
+        hs = head_scope(self)
+        if self.fl_pooled:
+            name = 'central' + {'shared': '', 'client': '_hclient',
+                                'subject': '_hsubject'}[hs]
+        elif self.fl_local_only:
             name = 'local'
+        elif self.fl_ditto_lambda is not None:
+            name = 'ditto'
         elif self.fl_local_fc:
-            name = 'fedper' if self.fl_local_head_mode == 'train' else 'fedper_frozen'
+            name = ('fedrep' if self.fl_fedrep_head_epochs
+                    else 'fedper' if self.fl_local_head_mode == 'train' else 'fedper_frozen')
+            if hs == 'subject':
+                name += '_hsubject'
         else:
             name = 'shared'
+        sam, batch = bool(self.fl_sam_rho), self.fl_bn_eval_stats == 'batch'
+        name += '_fedbs' if sam and batch else '_sam' if sam else '_bstats' if batch else ''
         if self.freeze_trunk:
             name += '_rnd'
         if self.head_refit_enabled:

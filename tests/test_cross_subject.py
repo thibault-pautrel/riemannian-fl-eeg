@@ -545,9 +545,10 @@ def test_per_subject_statistics_are_refused_where_they_mean_nothing():
         FLConfig(fl_bn_per_subject=True, fl_subjects_per_client=2)
     with pytest.raises(ValueError, match="several subjects per client"):
         FLConfig(spdnet_use_batch_norm=True, fl_bn_per_subject=True)
-    with pytest.raises(ValueError, match="federated training"):
-        FLConfig(spdnet_use_batch_norm=True, fl_bn_per_subject=True,
-                 fl_subjects_per_client=2, fl_local_only=True)
+    # Local-only clients of several subjects keep statistics per subject too (their
+    # selected state includes them: FLClient.snapshot).
+    FLConfig(spdnet_use_batch_norm=True, fl_bn_per_subject=True,
+             fl_subjects_per_client=2, fl_local_only=True)
     with pytest.raises(SystemExit):              # one subject per client: no effect
         check_command(["--dataset", "BNCI2014_001", "--use-batch-norm",
                        "--bn-per-subject", "--save-dir", "x"])

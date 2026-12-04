@@ -49,8 +49,13 @@ SPD batch norm, ``eegnet_nobn`` (EEGNet without normalisation) or ``eegnet_bn``
 
 ``scope`` names the personalisation of a federated run (``FLConfig.personalisation_name``):
 ``shared`` (trunk and head), ``fedper`` (personal head trained during the rounds),
-``fedper_frozen`` (personal head pinned during the rounds) or ``local`` (nothing
-shared), with ``_rnd`` when the trunk is frozen and ``+refit`` with a head re-fit. A
+``fedrep`` (personal head trained apart from the trunk), ``fedper_frozen`` (personal
+head pinned during the rounds), ``ditto`` (personal models), ``local`` (nothing
+shared) or ``central`` (``--pooled``: one client of every subject), with
+``_hsubject`` for a head per subject (``_hclient`` per client in a pooled run),
+``_fedbs``, ``_sam`` or ``_bstats`` for SAM and batch statistics at evaluation,
+``_rnd`` when the trunk is frozen and ``+refit`` with a head re-fit. A batch norm per
+subject adds ``subj`` to ``arch`` (``group``: per group of a pooled run). A
 centralised run has no scope, or ``rnd`` when its trunk is frozen.
 """
 from __future__ import annotations
@@ -93,6 +98,11 @@ def arch_name(cfg: Dict[str, Any]) -> str:
     """Architecture label of a run from its configuration (see module docstring)."""
     model = str(cfg.get("model_type", "?")).lower()
     shared = "" if cfg.get("fl_fedbn", True) else "shared"
+    bn_scope = cfg.get("fl_bn_scope")
+    if bn_scope == "subject":
+        shared = "subj"                      # one batch norm per subject
+    elif cfg.get("fl_pooled") and bn_scope == "client":
+        shared = "group"                     # one per group of the pooled client
     if model == "spdnet":
         name = "spdnet"
         if str(cfg.get("spdnet_hidden_dims") or "").strip():
@@ -115,15 +125,27 @@ def arch_name(cfg: Dict[str, Any]) -> str:
 
 def scope_name(cfg: Dict[str, Any]) -> str:
     """Personalisation of a federated run from its configuration (module docstring)."""
-    if str(cfg.get("model_type")) == "tslr":           # rfl/experiments/run_tslr.py
+    if str(cfg.get("model_type")) in ("tslr", "mdm"):  # rfl/experiments/run_tslr.py
         return str(cfg.get("tslr_mode", "local"))
-    if cfg.get("fl_local_only"):
+    head = cfg.get("fl_head_scope") or ("client" if cfg.get("fl_local_fc") else "shared")
+    if cfg.get("fl_pooled"):
+        name = "central" + {"shared": "", "client": "_hclient",
+                            "subject": "_hsubject"}[head]
+    elif cfg.get("fl_local_only"):
         name = "local"
+    elif cfg.get("fl_ditto_lambda") is not None:
+        name = "ditto"
     elif cfg.get("fl_local_fc"):
         frozen = str(cfg.get("fl_local_head_mode", "train")) == "frozen"
-        name = "fedper_frozen" if frozen else "fedper"
+        name = ("fedrep" if cfg.get("fl_fedrep_head_epochs")
+                else "fedper_frozen" if frozen else "fedper")
+        if head == "subject":
+            name += "_hsubject"
     else:
         name = "shared"
+    sam = bool(cfg.get("fl_sam_rho"))
+    batch = cfg.get("fl_bn_eval_stats", "running") == "batch"
+    name += "_fedbs" if sam and batch else "_sam" if sam else "_bstats" if batch else ""
     if cfg.get("freeze_trunk"):
         name += "_rnd"
     if str(cfg.get("fl_head_refit_epochs") or "").strip().strip("0,; "):
@@ -156,8 +178,8 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
         # 'pooled': every subject in one client, a batch norm per subject
         # (plans/mi_spdnet_bn_pooled.py).
         "clients": (None if cfg.get("data_path")
-                    else "pooled" if cfg.get("fl_bn_per_subject")
-                    and len(info.get("client_subjects") or [0, 0]) == 1
+                    else "pooled" if cfg.get("fl_pooled") or (cfg.get("fl_bn_per_subject")
+                    and len(info.get("client_subjects") or [0, 0]) == 1)
                     else cfg.get("fl_client_partition", "subject")),
         "participation": _num(cfg.get("fl_client_fraction", 1.0)),
         "eps": _num(cfg.get("dp_target_eps")) if private else math.nan,

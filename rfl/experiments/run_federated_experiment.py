@@ -15,6 +15,11 @@ Personalisation (rfl/federated/client.py, rfl/federated/personalization.py):
     --head-refit-epochs     re-fit the head on each client after the last round
     --local-only            no broadcast, no aggregation (baseline)
     --freeze-trunk          random-feature control, only the head trains
+    --head-scope, --bn-scope   head and batch norm shared, per client or per subject
+    --pooled                centralised training with the same scopes
+    --fedrep-head-epochs    FedRep (head, then trunk, every round)
+    --ditto-lambda          Ditto (personal models towards the global one)
+    --fedbs                 FedBS (FedBN, SAM, batch statistics at evaluation)
 Normalisation layers (EEGNet --eegnet-norm-type batch, SPDNet --use-batch-norm) stay
 local by default (FedBN). --no-fedbn shares them.
 
@@ -196,6 +201,17 @@ def run_federated_experiment(
     # Shapes and sampling rate are shared by all clients. The label set may not be.
     data_info = clients[0].info
     n_classes = _global_n_classes(clients, verbose=verbose)
+
+    # ReEig floors from the training covariances of this run (--reeig-floors-from train).
+    floors_info = None
+    if (config.spdnet_reeig_floors_from == "train"
+            and not str(config.spdnet_epsilons).strip()):
+        floors_info = _train_floors(config, clients)
+        config.save(save_dir)         # with the floors
+        if verbose:
+            print(f"[SPDNet] ReEig floors from the training covariances "
+                  f"({floors_info['n_matrices']} matrices, {floors_info['subjects']} "
+                  f"subjects): {floors_info['floors']}")
 
     # ---- global model --------------------------------------------------------
     global_model = _build_global_model(config, data_info, n_classes, device, verbose)
@@ -393,6 +409,7 @@ def run_federated_experiment(
             "target_role": config.target_role,
         },
         "personalisation": config.personalisation_name(),
+        "reeig_floors": floors_info,
         "dp_budget": dp_budget,
         "report_rule": report_rule,
         "final_metrics": final_metrics,
@@ -453,6 +470,28 @@ def run_federated_experiment(
         print(f"{'=' * 70}\n")
 
     return results
+
+
+def _train_floors(config: FLConfig, clients: List[Any]) -> Dict[str, Any]:
+    """The ReEig floors of --reeig-percentile on the training covariances of the
+    clients (analyze_covariances.train_floors), written to config.spdnet_epsilons.
+
+    In a deployment the clients would compute this percentile together (a federated
+    quantile of the spectra): it is a hyperparameter of the trunk, set once before
+    training. Here the covariances are pooled."""
+    from rfl.experiments.analyze_covariances import (dataset_covariances, input_bn_tag,
+                                                     train_floors)
+    covs = dataset_covariances([c.train_loader.dataset for c in clients])
+    subjects = np.concatenate([np.asarray(c.train_subjects) for c in clients])
+    q = config.spdnet_reeig_percentile
+    if config.spdnet_reeig_percentile_2 is not None:
+        q = [q, config.spdnet_reeig_percentile_2]
+    info = train_floors(covs, subjects, config.spdnet_hidden_dims,
+                        bool(config.spdnet_use_batch_norm), q,
+                        input_bn=input_bn_tag(config),
+                        trace_normalize=bool(config.spdnet_trace_normalize))
+    config.spdnet_epsilons = info["floors"]
+    return info
 
 
 @torch.no_grad()
@@ -616,6 +655,17 @@ def _build_arg_parser():
                    help="Running statistics of the batch norms per subject of a client "
                         "(batches of one subject) rather than per client. Needs FedBN "
                         "and --subjects-per-client above 1.")
+    g.add_argument("--pooled", action="store_true",
+                   help="Centralised training: every source subject in one client, an "
+                        "optimiser that keeps its state (a round is an epoch). The "
+                        "groups of --subjects-per-client subjects (the clients of the "
+                        "federated counterpart) define the scope 'client' of "
+                        "--head-scope and --bn-scope.")
+    g.add_argument("--bn-scope", default=None, choices=["shared", "client", "subject"],
+                   help="Batch norm shared (as --no-fedbn), per client (FedBN, the "
+                        "default) or per subject of a client (parameters and "
+                        "statistics). With --pooled: shared (default), per group, per "
+                        "subject.")
     g.add_argument("--no-fedbn", dest="fedbn", action="store_false",
                    help="Share the normalisation layers (EEGNet BatchNorm, SPD batch "
                         "norm) instead of keeping them on each client (FedBN). Trainable "
@@ -627,6 +677,31 @@ def _build_arg_parser():
     g.add_argument("--local-fc", action="store_true",
                    help="Personal classifier head (FedPer): only the trunk is "
                         "aggregated.")
+    g.add_argument("--head-scope", default=None, choices=["shared", "client", "subject"],
+                   help="Classifier head shared, per client (FedPer, as --local-fc) or "
+                        "per subject of a client. With --pooled: shared (default), per "
+                        "group of --subjects-per-client subjects, per subject.")
+    g.add_argument("--fedrep-head-epochs", type=int, default=0,
+                   help="FedRep: in each round, this many epochs of the personal head "
+                        "with the trunk frozen, then --local-epochs of the trunk with the "
+                        "head frozen (Collins et al., 2021: 10). 0: FedPer.")
+    g.add_argument("--ditto-lambda", type=float, default=None,
+                   help="Ditto: each client also trains a personal model towards the "
+                        "global one with this proximal weight, and the personal models "
+                        "are evaluated (Li et al., 2021).")
+    g.add_argument("--ditto-epochs", type=int, default=None,
+                   help="Epochs of the Ditto personal model per round (default: "
+                        "--local-epochs).")
+    g.add_argument("--sam-rho", type=float, default=0.0,
+                   help="Sharpness-aware local steps of radius rho (0: off).")
+    g.add_argument("--bn-eval-stats", default="running", choices=["running", "batch"],
+                   help="Batch norms at evaluation: running statistics, or the "
+                        "statistics of each evaluation batch (FedBS).")
+    g.add_argument("--bn-eval-batch-size", type=int, default=8,
+                   help="Evaluation batch size with --bn-eval-stats batch (FedBS: 8).")
+    g.add_argument("--fedbs", action="store_true",
+                   help="FedBS (Jia et al., IEEE TNSRE 2024): FedBN, SAM with rho 0.1 "
+                        "(unless --sam-rho) and batch statistics at evaluation.")
     g.add_argument("--local-head-mode", type=str, default="train",
                    choices=["train", "frozen"],
                    help="With --local-fc: train the head during the rounds (under DP it "
@@ -715,6 +790,10 @@ def _build_arg_parser():
     g.add_argument("--floors-file", default=None,
                    help="Floors file of --reeig-percentile (default "
                         "$RFL_RESULTS/reeig_floors/<dataset>.json).")
+    g.add_argument("--reeig-floors-from", default="file", choices=["file", "train"],
+                   help="Floors of --reeig-percentile: from the floors file, or "
+                        "computed on the training covariances of this run (every "
+                        "training subject, no validation or test trial).")
     g.add_argument("--stiefel", default="projection",
                    choices=["projection", "trivialization"],
                    help="BiMap weights: optimiser step then polar projection, or the "
@@ -814,6 +893,14 @@ def apply_defaults(args, src: str):
                         if args.model == "spdnet" else 1e-4)
     if args.lr_min is None:
         args.lr_min = args.learning_rate / 100.0
+    if getattr(args, "fedbs", False):
+        # FedBS: SAM of radius 0.1 and batch statistics at evaluation, with FedBN.
+        if not args.sam_rho:
+            args.sam_rho = 0.1
+        args.bn_eval_stats = "batch"
+        if not args.fedbn:
+            raise SystemExit("--fedbs keeps the batch norms on the clients: drop "
+                             "--no-fedbn")
     return args
 
 
@@ -841,6 +928,7 @@ def config_from_args(args) -> FLConfig:
         fl_weight_by_samples=args.weight_by_samples,
         fl_fedbn=args.fedbn,
         fl_bn_per_subject=args.bn_per_subject,
+        fl_pooled=args.pooled, fl_bn_scope=args.bn_scope,
         # personalisation
         fl_local_fc=args.local_fc,
         fl_local_head_mode=args.local_head_mode,
@@ -850,6 +938,11 @@ def config_from_args(args) -> FLConfig:
         fl_head_refit_selection=args.head_refit_selection,
         fl_local_only=args.local_only,
         freeze_trunk=args.freeze_trunk,
+        fl_head_scope=args.head_scope,
+        fl_fedrep_head_epochs=args.fedrep_head_epochs,
+        fl_ditto_lambda=args.ditto_lambda, fl_ditto_epochs=args.ditto_epochs,
+        fl_sam_rho=args.sam_rho, fl_bn_eval_stats=args.bn_eval_stats,
+        fl_bn_eval_batch_size=args.bn_eval_batch_size,
         # privacy
         dp_enabled=args.dp_enabled,
         dp_level=args.dp_level,
@@ -880,6 +973,7 @@ def config_from_args(args) -> FLConfig:
         optimizer=args.optimizer, sgd_momentum=args.momentum,
         spdnet_stiefel=args.stiefel, spdnet_reeig_percentile=args.reeig_percentile,
         spdnet_reeig_percentile_2=args.reeig_percentile_2,
+        spdnet_reeig_floors_from=args.reeig_floors_from,
         lr_schedule=args.lr_schedule, lr_min=args.lr_min,
         lr_plateau_patience=args.lr_plateau_patience,
         lr_plateau_factor=args.lr_plateau_factor,

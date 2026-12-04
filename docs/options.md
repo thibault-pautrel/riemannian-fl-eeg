@@ -15,7 +15,87 @@
 | `--no-fedbn` | share the normalisation layers (default: kept on each client, FedBN) |
 | `--client-partition iid` | trials dealt at random to the clients instead of one subject per client |
 | `--subjects-per-client k` | clients of at most k consecutive subjects, sizes differing by at most one (96 subjects by 5: 16 clients of 5 and 4 of 4; versions before the cross-subject branch left a last client of 1) |
-| `--bn-per-subject` | with k > 1 and FedBN: running statistics per subject, sub-batches of distinct subjects at each step |
+| `--bn-per-subject` | with k > 1 (or `--pooled`) and FedBN: running statistics per subject, sub-batches of distinct subjects at each step |
+| `--head-scope shared/client/subject` | the head shared, per client (FedPer, as `--local-fc`) or per subject of a client |
+| `--bn-scope shared/client/subject` | the batch norm shared (as `--no-fedbn`), per client (FedBN) or per subject of a client (parameters and statistics) |
+| `--pooled` | centralised training in the federated runner: one client of every subject, the groups of `--subjects-per-client` subjects kept for the scope `client` |
+| `--fedrep-head-epochs 10` | FedRep: each round, head epochs with the trunk frozen, then `--local-epochs` of trunk with the head frozen |
+| `--ditto-lambda L` | Ditto: a personal model per client, trained towards the global model, evaluated in its place |
+| `--fedbs` | FedBS: FedBN, SAM (`--sam-rho`, 0.1) and batch statistics at evaluation (`--bn-eval-stats batch`, `--bn-eval-batch-size 8`) |
+
+### Scopes: per client or per subject
+
+A client holds one subject (`--subjects-per-client 1`) or several. Its head and its
+batch norm can be shared, kept per client, or kept per subject
+(`rfl/federated/domains.py`). A part kept per subject has one copy per subject of the
+client, each a torch Parameter of its own: the gradient of a trial reaches the copy of
+its subject only, and Adam leaves a copy absent from a step as it is.
+
+- A batch norm per subject needs batches of one subject: as for `--bn-per-subject`, a
+  training step takes sub-batches of distinct subjects, swaps in the copies of each
+  subject before its sub-batch, and makes one optimiser step on their joint loss.
+- A head per subject needs nothing of the kind: the batches stay those of the client
+  (mixed subjects), and each trial goes through the head of its subject (a forward
+  hook on the head). A head per subject thus changes nothing else, the batch norm
+  included. With a batch norm per subject as well, the head of each sub-batch is
+  swapped in with its batch norm.
+
+Evaluation routes each trial through the copies of its subject. `client_states.pt`
+saves the copies under `@subject/<s>/<key>`.
+
+`--pooled` trains the centralised counterpart in the same runner: one client of every
+subject, an optimiser that keeps its state across rounds (a round is then an epoch),
+and an aggregation that returns the model exactly. The groups of `--subjects-per-client`
+consecutive subjects (the clients of the federated arm) stay as groups: scope `client`
+is one copy per group (`@group/<g>/<key>`), scope `subject` one per subject. The
+defaults give the centralised model (one head, one batch norm). The arms
+
+| Federated arm | Capacity-matched centralised arm |
+|---|---|
+| `--local-fc` (k = 1) | `--pooled --head-scope subject` |
+| `--local-fc` with FedBN (k = 1) | `--pooled --head-scope subject --bn-scope subject` |
+| `--subjects-per-client K --local-fc` | `--pooled --subjects-per-client K --head-scope client` |
+| `--subjects-per-client K --head-scope subject` | `--pooled --head-scope subject` |
+
+differ only by federation. The result tables name them `central`, `central_hsubject`,
+`central_hclient` (scope), with `subj` or `group` in `arch` for a batch norm per
+subject or per group.
+
+### Other personalised baselines
+
+- FedRep (Collins et al., ICML 2021; code of the paper): one optimiser per round, the
+  personal head trained alone for `--fedrep-head-epochs` epochs (10 in the paper), then
+  the trunk alone for `--local-epochs` epochs. The evaluation uses the aggregated trunk
+  and the head of the same round, as FedPer. Works with a head per client or per
+  subject. The code of the paper also trains the heads alone in its last round before
+  the final evaluation: with one head per client, `--head-refit-epochs 10
+  --head-refit-selection fixed` does the same on the reported model.
+- FedAvg + fine-tuning: the shared head re-fitted by each client after training
+  (`--head-refit-epochs`, below). With `--local-head-mode frozen`, a head pinned during
+  the rounds then fitted: FedBABU (Oh et al., ICLR 2022).
+- Ditto (Li et al., ICML 2021, Algorithm 1): each round, each client first trains its
+  personal model v for `--ditto-epochs` (default `--local-epochs`) on its loss plus
+  lambda / 2 ||v - w||^2, w the global model it received (the keys the server
+  aggregates), then trains the global model as usual. The personal models, with their
+  own optimiser and batch norm, are evaluated and reported. The paper uses SGD: with
+  Adam, lambda is a weight of the loss whose pull is bounded by the step size.
+- FedBS (Jia et al., IEEE TNSRE 2024; code of the paper): batch norms kept on each client
+  (FedBN), local steps with SAM of radius 0.1 (the gradient taken at
+  w + rho g / ||g||, g over every parameter with a gradient, the step from w), and
+  batch norms that normalise each evaluation batch with its own statistics (8 trials of
+  one client, a last batch of one trial joined to the one before). The second forward
+  of SAM leaves the running statistics as the first one left them. The paper evaluates
+  a held-out subject (leave one subject out): here FedBS runs in the within-subject
+  protocol of the other arms, with their optimiser, participation and local epochs
+  (the paper: SGD with momentum 0.9 and weight decay 1e-4, half the clients per round,
+  2 local epochs, uniform client weights in its code).
+- Classical baselines per subject: `run_tslr --mode local` (tangent space at the
+  subject's mean, which re-centres it, then logistic regression) and
+  `run_tslr --mode local --classifier mdm` (minimum distance to the Riemannian class
+  means).
+
+The plans `mi_pers`, `mi_pers_eegnet` and `mi_pers_classical` run them all
+(`RFL_PERS_K` sets the clients' size).
 
 ## Aggregation rules (SPDNet)
 
@@ -34,6 +114,17 @@ A client outside it ends the run as diverged (too large a learning rate or too m
 local epochs), and the selection then leaves its cell out.
 
 ## Deep SPDNet and ReEig floors
+
+`--reeig-floors-from train` (with `--reeig-percentile`) computes the floors of a run on
+its own training covariances, after the split: every training subject, at most 2000
+matrices shared equally between them, the rule of `analyze_covariances` (spectrum
+entering each ReEig, random Stiefel BiMaps, GAH whitening behind a batch norm). No
+validation or test trial, and no subject outside the training set, reaches the
+architecture. The floors go to `spdnet_epsilons` in `config.json` and `reeig_floors` in
+the results. A federated deployment would compute this percentile together (a
+federated quantile): the runner pools the clients' training covariances. The default,
+`file`, reads the floors file below (first five subjects, all their trials).
+
 
 `--hidden-dims 32,16` stacks two blocks, each BiMap -> ReEig, with an SPD batch norm
 after each ReEig under `--use-batch-norm`. `--reeig-percentile Q` sets every floor to

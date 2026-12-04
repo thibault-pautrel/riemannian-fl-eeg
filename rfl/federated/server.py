@@ -157,9 +157,16 @@ class FLServer:
                            else "(noise added by each client)"))
         elif bool(config.dp_enabled):
             logger.info("[Server] Local training: DP-RFedProj steps (record-level DP)")
-        if bool(config.fl_local_fc):
-            logger.info("[Server] Scope: SHARED TRUNK, PERSONAL HEAD (FedPer, head "
-                  f"{config.fl_local_head_mode})")
+        if getattr(config, "fl_pooled", False):
+            logger.info("[Server] Scope: CENTRALISED (one client of every subject), "
+                        f"{config.personalisation_name()}")
+        elif getattr(config, "fl_ditto_lambda", None) is not None:
+            logger.info(f"[Server] Scope: DITTO (lambda {config.fl_ditto_lambda}), the "
+                        "personal models are evaluated")
+        elif bool(config.fl_local_fc):
+            logger.info("[Server] Scope: SHARED TRUNK, PERSONAL HEAD ("
+                        f"{config.personalisation_name()}, head "
+                        f"{config.fl_local_head_mode})")
         elif bool(config.fl_local_only):
             logger.info("[Server] Scope: PURELY LOCAL -- no broadcast, no aggregation")
         if self.is_spdnet:
@@ -282,6 +289,11 @@ class FLServer:
         else:
             agg = self._aggregate_rule(strategy, client_state_dicts,
                                        client_stiefel_matrices, client_weights)
+            if getattr(self.config, "fl_pooled", False):
+                # One client (centralised training): its upload is the model, without
+                # the round-off of a mean of one Stiefel matrix.
+                only = client_state_dicts[0]
+                agg = {k: only[k].clone() for k in agg}
         if not self.fedbn:
             self._share_spd_batchnorm(agg, client_state_dicts, client_weights)
         if self.config.freeze_trunk:
@@ -616,8 +628,7 @@ class FLServer:
                             else v > max(x for x in prev if x == x)))):
                     # The client's own selected model (strict improvement, NaN never
                     # selected), loaded at the end with report_rule='selected'.
-                    self._local_best[client.client_id] = copy.deepcopy(
-                        client.local_model.state_dict())
+                    self._local_best[client.client_id] = client.snapshot()
                 st['hist'].append(float(v))
                 self._client_hist[client.client_id] = st['hist']
                 if stop_patience > 0 and not self._client_stopped[client.client_id]:
@@ -717,6 +728,10 @@ class FLServer:
             try:
                 if local_only:
                     evals = client.evaluate_local_model(criterion, splits=("val", "test"))
+                elif getattr(client, "personal_model", None) is not None:
+                    # Ditto: the personal models are the deployed models.
+                    evals = client.evaluate_personal_model(criterion,
+                                                           splits=("val", "test"))
                 else:
                     evals = client.evaluate_global_model(
                         self.global_state_dict, criterion, splits=("val", "test"))
@@ -841,7 +856,7 @@ class FLServer:
             if report_rule == 'selected':
                 for c in clients:
                     if c.client_id in self._local_best:
-                        c.local_model.load_state_dict(self._local_best[c.client_id])
+                        c.restore(self._local_best[c.client_id])
             return
         if report_rule == 'selected' and self.best_state_dict is not None:
             for c in clients:
@@ -951,6 +966,12 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
 
     client_subjects = create_client_subject_mapping(members(all_subjects, config),
                                                     subjects_per_client)
+    group_of = None
+    if getattr(config, "fl_pooled", False):
+        # Centralised training: one client of every source subject, the clients of
+        # the federated counterpart kept as groups (rfl/federated/domains.py).
+        group_of = {s: g for g, subs in enumerate(client_subjects) for s in subs}
+        client_subjects = [[s for subs in client_subjects for s in subs]]
     iid = config.fl_client_partition == 'iid'
     if verbose:
         logger.info(f"\n{'=' * 70}")
@@ -1065,7 +1086,7 @@ def create_fl_clients_and_targets(dataset_name: str, all_subjects: List[int],
             client_id=client_id, subjects=subs, dataset_name=dataset_name,
             config=config, device=device,
             use_fedbn=bool(config.fl_fedbn),
-            use_local_fc=use_local_fc,
+            use_local_fc=use_local_fc, groups=group_of,
         )
         if not tr:
             raise ValueError(f"client {client_id} (subjects {subs}) has no training "

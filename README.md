@@ -43,6 +43,7 @@ python -m rfl.experiments.run_federated_experiment --dataset BNCI2014_001 --mode
     --eegnet-norm-type batch --rounds 200 --batch-size 32 --learning-rate 0.01
 python -m rfl.experiments.run_centralized_experiment --dataset BNCI2014_001 --model spdnet
 python -m rfl.experiments.run_tslr --dataset BNCI2014_001 --mode local     # TS+LR baseline
+python -m rfl.experiments.run_tslr --dataset BNCI2014_001 --classifier mdm  # MDM baseline
 ```
 
 Datasets: BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017, PhysionetMI, Stieger2021,
@@ -62,6 +63,10 @@ Lee2019_MI, Liu2024. One client per subject by default. Data go to `$MNE_DATA` (
 | `--client-partition iid` | IID clients instead of one subject per client |
 | `--train-trials-per-class N` | keep N training trials per class and subject |
 | `--subjects-per-client 5 --bn-per-subject` | clients of 5 subjects, batch-norm statistics per subject |
+| `--head-scope subject`, `--bn-scope subject` | a head, a batch norm per subject of each client |
+| `--pooled` | centralised training with the same scopes (per group of `--subjects-per-client`, per subject) |
+| `--fedrep-head-epochs 10`, `--ditto-lambda 0.1`, `--fedbs` | FedRep, Ditto, FedBS |
+| `--reeig-percentile 15 --reeig-floors-from train` | ReEig floors computed on the run's training covariances |
 | `--input-batch-norm` | SPD batch norm on the input, before the first BiMap |
 | `--target-subjects S --val-subjects V --target-ns 0 5` | cross-subject protocol: train without S and V, select on V, then adapt to S |
 | `--dp-enabled --dp-target-eps 10` | record-level differential privacy |
@@ -85,6 +90,7 @@ within 3000 rounds, and the model of the lowest validation loss is reported.
 | `mi_study` | All of them, for one dataset |
 | `mi_agg` (`_calib`) | How do the Stiefel aggregation rules interact with the client partition, the participation and the number of local epochs (two-block SPDNet, FedPer + FedBN)? |
 | `mi_spdnet_bn_pooled`, `mi_eegnet_bn_pooled` | Centralised reference of the batch-norm study: all subjects pooled, statistics per subject |
+| `mi_pers` (`_eegnet`, `_classical`) | Personalisation baselines: centralised with a head or batch norm per subject (or client), FedPer, FedRep, FedAvg + fine-tuning, Ditto, FedBS, local, TS+LR, MDM |
 | `mi_xsubj` (`_calib`, `_eegnet`, `_tslr`) | Does a model trained on other subjects, centrally or federated, generalise to a new subject, with N calibration trials (nested cross-validation over subjects; clients of 1 or 5 subjects, input batch norm, statistics per client or per subject)? |
 
 ```bash
