@@ -87,9 +87,25 @@ def _client_arrays(client) -> Dict[str, tuple]:
     return out
 
 
+# The covariances are stored in float32 (rfl/data/datasets.py): an eigenvalue below this
+# fraction of the largest one is rounding noise, possibly zero or negative.
+EIG_FLOOR = float(np.finfo(np.float32).eps)
+
+
 def _trace_normalise(X: np.ndarray) -> np.ndarray:
+    """Each matrix divided by its trace, its eigenvalues floored at EIG_FLOOR times the
+    largest. Without the floor, the logarithm of an unresolved eigenvalue makes the
+    tangent vector infinite or NaN, or dominated by noise (Weibo2014 subjects 5 and 8,
+    one Liu2024 trial). A matrix that float32 resolves is returned unchanged."""
     tr = np.trace(X, axis1=1, axis2=2).clip(min=1e-12)
-    return X / tr[:, None, None]
+    X = X / tr[:, None, None]
+    w, V = np.linalg.eigh(X)
+    low = w[:, 0] < EIG_FLOOR * w[:, -1]
+    if low.any():
+        w = np.maximum(w[low], EIG_FLOOR * w[low, -1:])
+        X = X.copy()
+        X[low] = (V[low] * w[:, None, :]) @ np.swapaxes(V[low], 1, 2)
+    return X
 
 
 def tangent_features(clients_data: List[Dict[str, tuple]]) -> List[Dict[str, tuple]]:
