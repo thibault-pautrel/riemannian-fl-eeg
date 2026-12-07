@@ -1,17 +1,17 @@
-\begin{tabular}{llcc}
+\begin{tabular}{llcccc}
 \toprule
- & & \multicolumn{2}{c}{SPDNet} \\
-\cmidrule(lr){3-4}
-Clients & Head & BN (FedBN) & shared BN \\
+ & & \multicolumn{2}{c}{SPDNet} & \multicolumn{2}{c}{EEGNet} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Clients & Head & BN (FedBN) & shared BN & BN (FedBN) & shared BN \\
 \midrule
-subject & Local & $\mathbf{66.3} \pm 0.8$ & -- \\
- & FedPer & $\mathbf{68.1} \pm 1.1$ & $61.4 \pm 2.0$ \\
- & Shared head & $\mathbf{65.3} \pm 0.7$ & $61.3 \pm 1.8$ \\
+subject & Local & $\mathbf{66.3} \pm 0.8$ & -- & $\mathbf{64.6} \pm 1.3$ & -- \\
+ & FedPer & $\mathbf{68.1} \pm 1.1$ & $61.4 \pm 2.0$ & $\mathbf{68.8} \pm 1.3$ & $66.8 \pm 1.3$ \\
+ & Shared head & $\mathbf{65.3} \pm 0.7$ & $61.3 \pm 1.8$ & $\mathbf{68.0} \pm 1.1$ & $65.3 \pm 1.2$ \\
 \midrule
-IID & Local & $\mathbf{51.7} \pm 1.4$ & -- \\
- & FedPer & $53.3 \pm 1.4$ & $\mathbf{53.8} \pm 1.4$ \\
- & Shared head & $64.7 \pm 0.7$ & $\mathbf{65.5} \pm 1.1$ \\
+IID & Local & $\mathbf{51.7} \pm 1.4$ & -- & $\mathbf{51.2} \pm 1.2$ & -- \\
+ & FedPer & $53.3 \pm 1.4$ & $\mathbf{53.8} \pm 1.4$ & $58.8 \pm 5.8$ & $\mathbf{62.5} \pm 3.2$ \\
+ & Shared head & $64.7 \pm 0.7$ & $\mathbf{65.5} \pm 1.1$ & $65.5 \pm 1.2$ & $\mathbf{66.6} \pm 1.4$ \\
 \midrule
--- & Centralised & $\mathbf{64.6} \pm 0.9$ & -- \\
+-- & Centralised & $\mathbf{64.6} \pm 0.9$ & -- & $\mathbf{68.4} \pm 1.0$ & -- \\
 \bottomrule
 \end{tabular}
