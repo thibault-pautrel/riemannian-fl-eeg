@@ -9,7 +9,7 @@
 \maketitle
 \section{Batch norm}
 \begin{table}[htbp]\centering
-\caption{Batch norm and personalisation baselines: test accuracy (\%) averaged over the subjects, mean $\pm$ std over the seeds, the number of seeds in brackets when runs diverged (left out). Best mean of each row and network in bold. Shared head + FT: the shared head re-fitted by each client after training. Centralised: one model trained on the pooled trials, with one batch norm per subject (column BN) or one for all; each centralised cell has the personal capacity of the federated cell of the same column (FedPer: head per subject). Classical baselines: one value for both networks.}
+\caption{Batch norm and personalisation baselines: test accuracy (\%) averaged over the subjects, mean $\pm$ std over the seeds, the number of seeds in brackets when runs diverged (left out). Best mean of each row and network in bold. Shared head + FT: the shared head re-fitted by each client after training, when the re-fit raises its validation accuracy. Centralised: one model trained on the pooled trials, with one batch norm per subject (column BN) or one for all; each centralised cell has the personal capacity of the federated cell of the same column (FedPer: head per subject). Classical baselines: one value for both networks.}
 \resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_bn}}
 \end{table}
 \begin{table}[htbp]\centering
