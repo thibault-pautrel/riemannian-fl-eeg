@@ -10,7 +10,7 @@ from rfl.analysis import paper
 SUBJECTS = [1, 2, 3]
 
 
-def _run(root, plan, arm, seed, cfg, acc, refit=None, central=False):
+def _run(root, plan, arm, seed, cfg, acc, refit=None, central=False, pooled=False):
     d = root / plan / "final" / arm / "hp" / f"seed{seed}"
     d.mkdir(parents=True)
     cfg = {"dataset": "DS", "seed": seed, "learning_rate": 0.1, "batch_size": 8, **cfg}
@@ -18,10 +18,16 @@ def _run(root, plan, arm, seed, cfg, acc, refit=None, central=False):
         (d / "centralized_results.json").write_text(json.dumps(
             {"config": cfg, "test_metrics": {"accuracy": float(np.mean(acc))}}))
         return
+    final = {"per_client_test_acc": acc, "global_test_acc": float(np.mean(acc))}
+    clients = [[s] for s in SUBJECTS]
+    if pooled:                          # one client of every subject (--pooled)
+        final = {"per_client_test_acc": [float(np.mean(acc))],
+                 "per_subject_test_acc": {str(s): a for s, a in zip(SUBJECTS, acc)},
+                 "global_test_acc": float(np.mean(acc))}
+        clients = [SUBJECTS]
     res = {"config": cfg,
-           "fl_info": {"client_subjects": [[s] for s in SUBJECTS]},
-           "final_metrics": {"per_client_test_acc": acc,
-                             "global_test_acc": float(np.mean(acc))},
+           "fl_info": {"client_subjects": clients},
+           "final_metrics": final,
            "personalized_metrics": ({"personalized_per_client_test_acc": refit}
                                     if refit else None),
            "round_history": {"avg_test_acc": list(np.linspace(0.25, np.mean(acc), 50))}}
@@ -56,6 +62,21 @@ def _fake(root, rng):
                 if norm != "bnshared":
                     _run(root, plan, f"central_{model}_{norm}", seed, net(model, norm),
                          list(rng.uniform(0.4, 0.8, 3)), central=True)
+            # The personalisation baselines (mi_pers): FedPer + FedBN, the shared head
+            # and the capacity-matched centralised arms.
+            plan_p = "mi_DS_pers" + ("_eegnet" if model == "eegnet" else "")
+            fedbn = net(model, "bn")
+            for arm, a_cfg, pooled in (
+                    ("fedrep", {"fl_local_fc": True, "fl_fedrep_head_epochs": 10}, False),
+                    ("fedbs", {"fl_sam_rho": 0.1, "fl_bn_eval_stats": "batch"}, False),
+                    ("ditto", {"fl_ditto_lambda": 0.1}, False),
+                    ("pooled_hsubj_bnsubj", {"fl_pooled": True, "fl_head_scope": "subject",
+                                             "fl_bn_scope": "subject"}, True),
+                    ("pooled_bnsubj", {"fl_pooled": True, "fl_bn_scope": "subject"}, True),
+                    ("pooled_hsubj", {"fl_pooled": True, "fl_head_scope": "subject"},
+                     True)):
+                _run(root, plan_p, f"fed_{model}_{arm}", seed, {**fedbn, **a_cfg},
+                     list(rng.uniform(0.4, 0.8, 3)), pooled=pooled)
             for n in (5, 10, None):
                 tag = f"U{n}" if n else "full"
                 eeg = "_eegnet" if model == "eegnet" else ""
@@ -68,6 +89,18 @@ def _fake(root, rng):
                          seed, {**net(model, "bn"), "fl_local_fc": True,
                                 "fl_client_partition": "iid", "train_trials_per_class": n},
                          list(rng.uniform(0.3, 0.7, 3)))
+
+
+def _classical(root, rng):
+    for seed in (1, 2, 3):
+        for clf in ("tslr", "mdm"):
+            _run(root, "mi_DS_pers_classical", f"{clf}_local", seed,
+                 {"model_type": clf, "tslr_mode": "local"}, list(rng.uniform(0.4, 0.8, 3)))
+        for mode in ("local", "pooled"):
+            for n in (3, 5, 10, None):
+                _run(root, "mi_DS_datasize_tslr", f"tslr_{mode}_{f'U{n}' if n else 'full'}",
+                     seed, {"model_type": "tslr", "tslr_mode": mode,
+                            "train_trials_per_class": n}, list(rng.uniform(0.3, 0.7, 3)))
 
 
 def test_paper_writes_every_table_and_figure(tmp_path):
@@ -85,7 +118,7 @@ def test_paper_writes_every_table_and_figure(tmp_path):
     assert doc.count("\\input{") == 7 and "\\section{Data quantity}" in doc
     bn = (out / "tab_bn.tex").read_text()
     assert "Shared head &" in bn and "re-fitted" not in bn
-    assert "Centralised" in bn and "\\mathbf" in bn
+    assert "\ncentralised & Shared head &" in bn and "\\mathbf" in bn
     per = (out / "tab_bn_clients_spdnet.tex").read_text()
     assert all(f"\n{s} &" in per for s in SUBJECTS) and "Mean &" in per
     ds = (out / "tab_datasize.tex").read_text()
@@ -99,3 +132,41 @@ def test_paper_writes_every_table_and_figure(tmp_path):
         assert (out / "results.pdf").exists()          # the figures compile
     rounds = (out / "fig_bn_rounds.tex").read_text()
     assert "\\addlegendentry{FedPer}" in rounds and "\\addlegendentry{Local}" not in rounds
+    assert "FedRep" not in rounds and "Ditto" not in rounds
+
+
+def test_paper_baselines(tmp_path):
+    """The rows of the baselines in tab_bn and in the paired tests, TS+LR in the data
+    quantity."""
+    rng = np.random.default_rng(1)
+    _fake(tmp_path / "res", rng)
+    _classical(tmp_path / "res", rng)
+    out = tmp_path / "out"
+    paper.main(["DS", "--results", str(tmp_path / "res"), "--out", str(out)])
+    bn = (out / "tab_bn.tex").read_text()
+    for row in ("FedRep", "FedBS", "Ditto", "Shared head + FT", "Head per subject",
+                "TS+LR, per subject", "TS+LR, pooled (re-centred)", "MDM, per subject"):
+        assert f"& {row} &" in bn, row
+    assert "\ncentralised & Shared head &" in bn and "multicolumn{6}{c}" in bn
+    # The centralised runs of the batch-norm study (no BN; one BN for all: shared BN)
+    # have no per-subject accuracies: their cells fall back to the pooled test trials,
+    # with a dagger. The pooled runs with a batch norm per subject have them.
+    central = next(line for line in bn.splitlines() if line.startswith("centralised"))
+    cells = central.split(" & ")
+    assert "dagger" in cells[2] and "dagger" not in cells[3] and "dagger" in cells[4]
+    assert "pooled test trials" in (out / "results.tex").read_text()
+    # One row per seed and subject for each new arm; the FT rows from the re-fit.
+    det = __import__("pandas").read_csv(out / "clients.csv")
+    assert {"fedrep", "fedbs", "ditto", "ft", "central", "central_hsubject", "tslr",
+            "tslr_pooled", "mdm"} <= set(det["head"])
+    assert len(det[(det["head"] == "central_hsubject") & (det.model == "spdnet")]) == 2 * 3 * 3
+    tests = (out / "tab_bn_tests.tex").read_text()
+    for arm in ("Centralised, head per subject, BN per subject", "FedRep, BN (FedBN)",
+                "TS+LR, per subject", "MDM, per subject", "Shared head + FT, BN (FedBN)"):
+        assert arm in tests, arm
+    # TS+LR: a block of the table at the N of the networks (no 3), grey on the figure.
+    ds = (out / "tab_datasize.tex").read_text()
+    assert "\\emph{TS+LR}" in ds and "Pooled, re-centred & -- &" in ds
+    assert "& 3 &" not in ds
+    fig = (out / "fig_datasize.tex").read_text()
+    assert fig.count("rflTSLR,") == 2 * 1 + 1 and "TS+LR, per subject" in fig

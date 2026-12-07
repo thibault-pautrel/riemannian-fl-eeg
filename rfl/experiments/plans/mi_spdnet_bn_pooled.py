@@ -16,7 +16,10 @@ calibrations come from mi_study (finished): the DAG only adds these runs.
 
     export RFL_DATASET=BNCI2014_001
     bash condor/submit_dag.sh mi_spdnet_bn_pooled --memory 12GB
-    python -m rfl.analysis.paper BNCI2014_001         # row "pooled, BN per subject"
+
+Within subject, mi_pers supersedes it: its pooled arms keep the parameters and the
+statistics of the batch norm per subject, with a shared head or a head per subject, and
+rfl.analysis.paper reads them (block "centralised" of tab_bn), not this plan.
 """
 
 from rfl.data.registry import get_subjects

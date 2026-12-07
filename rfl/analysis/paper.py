@@ -4,30 +4,49 @@ studies.
     python -m rfl.analysis.paper BNCI2014_001 --out paper/BNCI2014_001 [--xsubj]
 
 Reads the final runs of one dataset under $RFL_RESULTS (mi_<dataset>_bn, _bn_eegnet,
-_datasize, _datasize_eegnet, _datasize_iid, _datasize_iid_eegnet, and with --xsubj
-_xsubj, _xsubj_eegnet, _xsubj_tslr) and writes, for the studies that have runs:
+the personalisation baselines _pers, _pers_eegnet, _pers_classical, the data quantity
+_datasize, _datasize_eegnet, _datasize_iid, _datasize_iid_eegnet, _datasize_tslr, and
+with --xsubj _xsubj, _xsubj_eegnet, _xsubj_tslr) and writes, for the studies that have
+runs:
 
-    tab_bn.tex                 batch norm: client mean test accuracy of every arm
+    tab_bn.tex                 batch norm and baselines: mean test accuracy over the
+                               subjects of every arm
     tab_bn_tests.tex, bn_tests.csv
-                               batch norm: paired tests over the subjects (`bn_tests`)
+                               batch norm and baselines: paired tests over the subjects
+                               (`bn_tests`)
     tab_bn_clients_<model>.tex batch norm: test accuracy of each subject
     fig_bn_rounds.tex          batch norm: client mean test accuracy against the round
     tab_datasize.tex           data quantity: accuracy against N (scenario U), subject
-                               clients, then IID clients (the control)
+                               clients, then IID clients (the control), then TS+LR
     fig_datasize.tex           data quantity: the same as a figure, one panel per network
-                               and client partition
+                               and client partition, TS+LR in grey on the subject panels
     tab_xsubj*.tex, fig_xsubj.tex, xsubj_*.csv
                                with --xsubj: cross-subject study (rfl/analysis/xsubj.py)
     clients.csv                every final run: test accuracy of each client
     results.tex, results.pdf   one document with all of them (pdf when pdflatex is found)
 
+Rows of tab_bn. With subject clients: Local, FedPer, FedRep, Shared head, Shared head +
+FT (the shared head of the batch-norm study re-fitted by each client after training:
+FedAvg + fine-tuning), FedBS and Ditto. Centralised: one model on the pooled training
+trials, with a shared head or a head per subject, and one batch norm per subject
+(column "BN (FedBN)") or one for all (column "shared BN"). Each centralised cell has the
+personal capacity of the federated cell above it (FedPer + FedBN and the head per
+subject with a batch norm per subject, and so on): their difference is the cost of the
+federation. The shared head with a shared batch norm is the centralised run of the
+batch-norm study. Classical: TS+LR per subject, TS+LR pooled (re-centred) and MDM per
+subject, in one cell across the networks.
+
+Every accuracy of tab_bn is the mean over the subjects of their own test accuracy
+(client_mean_acc, subject_mean_acc), so that the federated, centralised and classical
+rows estimate the same quantity. A centralised run without per-subject accuracies (run
+before they were recorded) falls back to the accuracy on the pooled test trials, marked
+with a dagger.
+
 Accuracies are in %. Tables: mean ± standard deviation over the seeds, best mean in bold
 (per row and network for the batch norm, per column and block for the data quantity), the
 number of seeds in brackets when some are missing (diverged runs, left out). Figures:
 mean over the seeds, with the standard error as error bars. A shared head is reported as
-trained: a head re-fitted by each client after training, if any, is left out. A
-centralised model is scored on
-the pooled test trials.
+trained, and its re-fit (if any) on a row of its own (Shared head + FT).
 
 Each tab_/fig_ file holds a bare `tabular` or `tikzpicture`, to \\input in a table or
 figure. The tables need \\usepackage{booktabs}, the figures \\usepackage{pgfplots} and
@@ -52,11 +71,22 @@ from rfl.analysis.results import load_runs
 from rfl.analysis.tikz import grid_figure
 
 MODELS = {"spdnet": "SPDNet", "eegnet": "EEGNet"}
-HEADS = {"local": "Local", "fedper": "FedPer", "shared": "Shared head",
-         "central": "Centralised", "pooled": "Pooled, BN per subject"}
+CLASSICAL = {"tslr": "TS+LR, per subject", "tslr_pooled": "TS+LR, pooled (re-centred)",
+             "mdm": "MDM, per subject"}
+HEADS = {"local": "Local", "fedper": "FedPer", "fedrep": "FedRep", "shared": "Shared head",
+         "ft": "Shared head + FT", "fedbs": "FedBS", "ditto": "Ditto",
+         "central": "Shared head", "central_hsubject": "Head per subject", **CLASSICAL}
+# Rows of tab_bn, by client partition.
+ROWS = {"subject": ["local", "fedper", "fedrep", "shared", "ft", "fedbs", "ditto"],
+        "iid": ["local", "fedper", "shared", "ft"],
+        "pooled": ["central", "central_hsubject"],
+        "classical": list(CLASSICAL)}
+GROUPS = {"subject": "subject", "iid": "IID", "pooled": "centralised", "classical": "--"}
 NORMS = {"nobn": "no BN", "bn": "BN (FedBN)", "shared": "shared BN"}
+DAGGER = "$^\\dagger$"
 # Colour: paradigm and head. Line and mark: normalisation.
-COLOURS = {"rflLocal": "EB6834", "rflShared": "2A78D6", "rflFedper": "1BAF7A"}
+COLOURS = {"rflLocal": "EB6834", "rflShared": "2A78D6", "rflFedper": "1BAF7A",
+           "rflTSLR": "52514E", "rflTSLRpooled": "A3A29C"}
 HEAD_COLOUR = {"local": "rflLocal", "fedper": "rflFedper", "shared": "rflShared"}
 NORM_LINE = {"bn": ("solid", "*"), "shared": ("dashed", "square*"),
              "nobn": ("densely dotted", "triangle*"), "": ("solid", "diamond*")}
@@ -66,6 +96,30 @@ def norm_of(arch: str) -> str:
     """Normalisation of an architecture label (rfl/analysis/results.py:arch_name)."""
     arch = str(arch)
     return "shared" if arch.endswith("bnshared") else "bn" if arch.endswith("_bn") else "nobn"
+
+
+def head_of(scope, clients) -> str:
+    """Row key of a federated run: its personalisation (`scope`), or for a centralised
+    run in the federated runner (clients 'pooled') its head."""
+    s = str(scope).replace("+refit", "")
+    if clients == "pooled":
+        return "central_hsubject" if s.startswith("central_hsubject") else "central"
+    return {"shared_fedbs": "fedbs"}.get(s, s)
+
+
+def arm_label(head: str, norm: str) -> str:
+    """Name of a cell of tab_bn in the paired tests."""
+    if head in CLASSICAL:
+        return CLASSICAL[head]
+    if head.startswith("central"):
+        n = "BN per subject" if norm == "bn" else NORMS[norm]
+        return f"Centralised, {HEADS[head].lower()}, {n}"
+    return f"{HEADS.get(head, head)}, {NORMS[norm]}"
+
+
+def classical_key(model: str, scope) -> str:
+    """Row key of a TS+LR or MDM run."""
+    return model + ("_pooled" if str(scope) == "pooled" else "")
 
 
 def final_runs(root: Path, dataset: str, studies: Sequence[str]) -> Optional[pd.DataFrame]:
@@ -84,17 +138,37 @@ def final_runs(root: Path, dataset: str, studies: Sequence[str]) -> Optional[pd.
     return df[~div].copy()
 
 
+def _concat(*dfs: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    dfs = [d for d in dfs if d is not None]
+    return pd.concat(dfs, ignore_index=True) if dfs else None
+
+
+def classical_runs(root: Path, dataset: str) -> Optional[pd.DataFrame]:
+    """TS+LR and MDM on all the trials: mi_<dataset>_pers_classical, completed by the
+    runs on all the trials of mi_<dataset>_datasize_tslr (TS+LR pooled, and TS+LR per
+    subject before mi_pers_classical has run)."""
+    pc = final_runs(root, dataset, ("pers_classical",))
+    dt = final_runs(root, dataset, ("datasize_tslr",))
+    if dt is not None:
+        dt = dt[dt.n_per_class.isna()]
+        if pc is not None:
+            done = set(zip(pc.model, pc.scope))
+            dt = dt[[(m, sc) not in done for m, sc in zip(dt.model, dt.scope)]]
+    return _concat(pc, dt)
+
+
 # --------------------------------------------------------------------------- #
 #  Table helpers
 # --------------------------------------------------------------------------- #
-def _cell(stats: Optional[pd.Series], bold: bool, n_max: int) -> str:
-    """'$m \\pm s$', the mean in bold, the number of seeds when below `n_max`."""
+def _cell(stats: Optional[pd.Series], bold: bool, n_max: int, mark: str = "") -> str:
+    """'$m \\pm s$', the mean in bold, the number of seeds when below `n_max`, then
+    `mark`."""
     if stats is None or not stats["count"]:
         return "--"
     m = f"\\mathbf{{{stats['mean']:.1f}}}" if bold else f"{stats['mean']:.1f}"
     s = stats["std"] if stats["count"] > 1 else 0.0
     n = f"\\,{{\\scriptsize ({int(stats['count'])})}}" if stats["count"] < n_max else ""
-    return f"${m} \\pm {s:.1f}${n}"
+    return f"${m} \\pm {s:.1f}${n}{mark}"
 
 
 def _best(values: List[Optional[pd.Series]]) -> Optional[float]:
@@ -115,28 +189,46 @@ def _write(path: Path, lines: List[str]) -> None:
 #  Batch-norm study
 # --------------------------------------------------------------------------- #
 def bn_cells(df: pd.DataFrame) -> pd.DataFrame:
-    """One row per run and head: model, clients, head, norm, seed, acc (%)."""
+    """One row per run and row of tab_bn: model, clients, head, norm, seed, acc (%),
+    and `fallback` when the accuracy is that of the pooled test trials.
+
+    The classical baselines get the model 'classical'. The centralised run of the
+    batch-norm study is the centralised shared head with a shared batch norm. A shared
+    head re-fitted after training adds a row 'ft' (its re-fitted accuracy)."""
     rows = []
     for _, r in df.iterrows():
         norm = norm_of(r.arch)
-        if r.kind == "centralized":
-            rows.append((r.model, "central", "central", norm, r.seed, r.test_acc))
+        if r.model in ("tslr", "mdm"):
+            rows.append(("classical", "classical", classical_key(r.model, r.scope), "nobn",
+                         r.seed, r.client_mean_acc, False))
             continue
-        rows.append((r.model, r.clients, str(r.scope).replace("+refit", ""), norm, r.seed,
-                     r.client_mean_acc))
-    t = pd.DataFrame(rows, columns=["model", "clients", "head", "norm", "seed", "acc"])
+        if r.kind == "centralized":
+            fallback = pd.isna(r.subject_mean_acc)
+            rows.append((r.model, "pooled", "central", "shared" if norm == "bn" else norm,
+                         r.seed, r.test_acc if fallback else r.subject_mean_acc, fallback))
+            continue
+        head = head_of(r.scope, r.clients)
+        rows.append((r.model, r.clients, head, norm, r.seed, r.client_mean_acc, False))
+        if str(r.scope).endswith("+refit") and r.clients != "pooled":
+            rows.append((r.model, r.clients, "ft", norm, r.seed, r.reduced_refit_test_acc,
+                         False))
+    t = pd.DataFrame(rows, columns=["model", "clients", "head", "norm", "seed", "acc",
+                                    "fallback"])
     t = t.dropna(subset=["acc"])
     t["acc"] *= 100
     return t
 
 
 def bn_table(cells: pd.DataFrame) -> List[str]:
-    """Rows: client partition and head. Columns: network and normalisation."""
+    """Rows: client partition and head. Columns: network and normalisation. The
+    classical baselines span the columns of every network."""
     models = [m for m in MODELS if m in set(cells.model)]
-    norms = [n for n in NORMS if n in set(cells.norm)]
+    norms = [n for n in NORMS if n in set(cells[cells.model != "classical"].norm)]
     k = len(norms)
     stats = {key: _stats(g.acc)
              for key, g in cells.groupby(["model", "clients", "head", "norm"])}
+    marked = {key for key, g in cells.groupby(["model", "clients", "head", "norm"])
+              if g.fallback.any()}
     n_max = int(max(s["count"] for s in stats.values()))
     lines = [f"\\begin{{tabular}}{{ll{'c' * k * len(models)}}}", "\\toprule",
              " & & " + " & ".join(f"\\multicolumn{{{k}}}{{c}}{{{MODELS[m]}}}" for m in models)
@@ -145,27 +237,29 @@ def bn_table(cells: pd.DataFrame) -> List[str]:
                      for i in range(len(models))),
              "Clients & Head & " + " & ".join([NORMS[n] for n in norms] * len(models))
              + " \\\\", "\\midrule"]
-    groups = [(c, ["local", "fedper", "shared"])
-              for c in ("subject", "iid") if c in set(cells.clients)]
-    if "pooled" in set(cells.clients):
-        groups.append(("pooled", ["shared"]))
-    if "central" in set(cells.clients):
-        groups.append(("central", ["central"]))
-    for gi, (clients, heads) in enumerate(groups):
+    groups = [c for c in ROWS if c in set(cells.clients)]
+    for gi, clients in enumerate(groups):
         if gi:
             lines.append("\\midrule")
         first = True
-        for head in heads:
-            parts = []
-            for m in models:
-                vals = [stats.get((m, clients, head, n)) for n in norms]
-                best = _best(vals)
-                parts += [_cell(v, v is not None and v["mean"] == best, n_max) for v in vals]
-            if all(p == "--" for p in parts):
-                continue
-            name = "" if not first else {"subject": "subject", "iid": "IID",
-                                         "central": "--",
-                                         "pooled": "pooled, BN per subject"}[clients]
+        for head in ROWS[clients]:
+            if clients == "classical":
+                v = stats.get(("classical", "classical", head, "nobn"))
+                if v is None:
+                    continue
+                parts = [f"\\multicolumn{{{k * len(models)}}}{{c}}{{{_cell(v, False, n_max)}}}"]
+            else:
+                parts = []
+                for m in models:
+                    keys = [(m, clients, head, n) for n in norms]
+                    vals = [stats.get(key) for key in keys]
+                    best = _best(vals)
+                    parts += [_cell(v, v is not None and v["mean"] == best, n_max,
+                                    DAGGER if key in marked else "")
+                              for key, v in zip(keys, vals)]
+                if all(p == "--" for p in parts):
+                    continue
+            name = GROUPS[clients] if first else ""
             lines.append(f"{name} & {HEADS[head]} & " + " & ".join(parts) + " \\\\")
             first = False
     lines += ["\\bottomrule", "\\end{tabular}"]
@@ -173,7 +267,8 @@ def bn_table(cells: pd.DataFrame) -> List[str]:
 
 
 def client_details(df: pd.DataFrame) -> pd.DataFrame:
-    """One row per federated run and client: its subjects and test accuracies (%)."""
+    """One row per federated run and client: its subjects, test accuracy (%) and row of
+    tab_bn (`head`, `norm`). A re-fitted shared head adds the rows of head 'ft'."""
     rows = []
     for _, r in df[df.kind == "federated"].iterrows():
         with open(os.path.join(r.path, "fl_results.json")) as f:
@@ -184,37 +279,51 @@ def client_details(df: pd.DataFrame) -> pd.DataFrame:
         if len(acc) == 1 and per_subject:        # one client of every subject (pooled)
             subjects = [[s] for s in per_subject]
             acc = list(per_subject.values())
-        for i, a in enumerate(acc):
-            s = subjects[i] if i < len(subjects) else []
-            rows.append({"arm": r.arm, "model": r.model, "arch": r.arch,
-                         "clients": r.clients, "scope": r.scope,
-                         "n_per_class": r.n_per_class, "seed": r.seed, "client": i,
-                         "subjects": "+".join(str(x) for x in s),
-                         "test_acc": 100 * a if a is not None else math.nan})
+        refit = (res.get("personalized_metrics") or {}).get(
+            "personalized_per_client_test_acc") or []
+        classical = r.model in ("tslr", "mdm")
+        base = {"arm": r.arm, "model": r.model, "arch": r.arch, "clients": r.clients,
+                "scope": r.scope, "n_per_class": r.n_per_class, "seed": r.seed,
+                "head": (classical_key(r.model, r.scope) if classical
+                         else head_of(r.scope, r.clients)),
+                "norm": "nobn" if classical else norm_of(r.arch)}
+        for head, values in ((base["head"], acc), ("ft", refit)):
+            for i, a in enumerate(values):
+                s = subjects[i] if i < len(subjects) else []
+                rows.append({**base, "head": head, "client": i,
+                             "subjects": "+".join(str(x) for x in s),
+                             "test_acc": 100 * a if a is not None else math.nan})
     return pd.DataFrame(rows)
 
 
 def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
-    """Paired tests of the batch-norm study over the subjects (subject clients): each
-    federated head against the local models of the same normalisation, and each
-    normalisation against no batch norm for the same head. A subject's accuracy is
-    averaged over its seeds; Wilcoxon signed-rank over the subjects, Student 95 %
-    interval of the mean difference, Holm within each network."""
+    """Paired tests of tab_bn over the subjects (subject clients). Batch-norm study:
+    each federated head against the local models of the same normalisation, and each
+    normalisation against no batch norm for the same head. Cost of the federation: each
+    federated arm against the centralised arm of the same personal capacity.
+    Baselines: FedPer + FedBN against FedRep, the re-fitted shared head, FedBS, Ditto,
+    TS+LR and MDM. A subject's accuracy is averaged over its seeds; Wilcoxon signed-rank
+    over the subjects, Student 95 % interval of the mean difference, Holm within each
+    network (the classical baselines are compared with each network)."""
     from scipy.stats import t as student, wilcoxon
 
     from rfl.analysis.stats import holm_bonferroni
-    d = det[det.clients.isin(["subject", "pooled"])].copy()
+    d = det[det.clients.isin(["subject", "pooled"])]
     if d.empty:
         return pd.DataFrame()
-    d["norm"] = d.arch.map(norm_of)
-    d["head"] = d.scope.str.replace("+refit", "", regex=False)
-    d.loc[d.clients == "pooled", "head"] = "pooled"
+    classical = d[d.model.isin(["tslr", "mdm"])]
+    d = pd.concat([d[d.model.isin(list(MODELS))]]
+                  + [classical.assign(model=m) for m in MODELS])
     acc = d.groupby(["model", "head", "norm", "subjects"]).test_acc.mean()
     pairs = [((h, n), ("local", n)) for h in ("fedper", "shared") for n in NORMS]
     pairs += [((h, n), (h, "nobn")) for h in ("local", "fedper", "shared")
               for n in ("bn", "shared")]
-    # FedBN against the pooled reference with a batch norm per subject.
-    pairs += [(("shared", "bn"), ("pooled", "bn")), (("fedper", "bn"), ("pooled", "bn"))]
+    pairs += [(("fedper", "bn"), ("central_hsubject", "bn")),
+              (("shared", "bn"), ("central", "bn")),
+              (("fedper", "shared"), ("central_hsubject", "shared"))]
+    pairs += [(("fedper", "bn"), b) for b in (("fedrep", "bn"), ("ft", "bn"), ("fedbs", "bn"),
+                                             ("ditto", "bn"), ("tslr", "nobn"),
+                                             ("mdm", "nobn"))]
     rows = []
     for m in MODELS:
         group = []
@@ -229,9 +338,8 @@ def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
                 p = float(wilcoxon(diff.to_numpy()).pvalue) if len(diff) >= 6 else math.nan
             except ValueError:                # every difference is zero
                 p = 1.0
-            group.append({"model": m, "arm": f"{HEADS[a[0]]}, {NORMS[a[1]]}",
-                          "vs": f"{HEADS[b[0]]}, {NORMS[b[1]]}", "n": len(diff),
-                          "diff": diff.mean(),
+            group.append({"model": m, "arm": arm_label(*a), "vs": arm_label(*b),
+                          "n": len(diff), "diff": diff.mean(),
                           "ci95": float(student.ppf(0.975, len(diff) - 1)) * se,
                           "win": float((diff > 0).mean()), "p_value": p})
         ok = [r for r in group if np.isfinite(r["p_value"])]
@@ -258,8 +366,7 @@ def client_table(det: pd.DataFrame, model: str) -> Optional[List[str]]:
     d = det[(det.model == model) & (det.clients == "subject")].copy()
     if d.empty:
         return None
-    d["norm"] = d.arch.map(norm_of)
-    d["base"] = d.scope.str.replace("+refit", "", regex=False)
+    d["base"] = d["head"]
     cols = [(h, n) for h in ("local", "fedper", "shared") for n in NORMS
             if not (h == "local" and n == "shared")]
     per = {(h, n): d[(d.base == h) & (d.norm == n)].assign(acc=lambda x: x.test_acc)
@@ -304,7 +411,9 @@ def bn_rounds(df: pd.DataFrame, path: Path) -> bool:
     Federated arms only: the local arm has no communication. A seed that stopped early keeps its last value up to the longest seed of its arm, so
     each curve runs until the last seed stops and ends on its plateau.
     """
-    fed = df[(df.kind == "federated") & (df.clients == "subject") & (df.scope != "local")]
+    scope = df.scope.astype(str).str.replace("+refit", "", regex=False)
+    fed = df[(df.kind == "federated") & (df.clients == "subject")
+             & scope.isin(["fedper", "shared"])]
     panels, used = [], set()
     for m in [m for m in MODELS if m in set(fed.model)]:
         series, top = [], 0
@@ -362,27 +471,36 @@ def _datasize_rows(df: pd.DataFrame) -> pd.DataFrame:
     def head(f: str) -> str:
         if f.startswith("Local"):
             return "local"
+        if f.startswith("Pooled"):
+            return "pooled"
         return "refit" if "re-fitted" in f else "shared" if "shared head" in f else "fedper"
 
     t["head"] = t.family.map(head)
     t = t[t["head"] != "refit"]                 # the shared head is reported as trained
     t["normkey"] = t.norm.map({"": "", "BN": "bn", "FedBN": "bn", "shared BN": "shared",
                                "no BN": "nobn"})
+    nets = t.model.isin(list(MODELS))
+    if nets.any():                              # TS+LR at the N of the networks only
+        t = t[nets | t.N.isin(set(t.N[nets]))]
     return t
 
 
-DS_HEADS = {"local": "Local", "fedper": "FedPer", "shared": "Shared head"}
-NORM_ORDER = ["nobn", "bn", "shared"]
+DS_HEADS = {"local": "Local", "pooled": "Pooled, re-centred", "fedper": "FedPer",
+            "shared": "Shared head"}
+NORM_ORDER = ["", "nobn", "bn", "shared"]
+TSLR_COLOUR = {"local": "rflTSLR", "pooled": "rflTSLRpooled"}
 
 
 PARTITIONS = {"subject": "", "iid": ", IID clients"}
 
 
 def _blocks(t: pd.DataFrame, keep_empty: bool = False):
-    """(title, rows) of each network and client partition, subject clients first.
+    """(title, rows) of each network and client partition, subject clients first, then
+    TS+LR (subject clients).
 
-    With keep_empty, a partition with runs yields every network of `t`, (title, None)
-    when the partition has none of its runs: the grid of the figure stays aligned.
+    With keep_empty (the figure), a partition with runs yields every network of `t`,
+    (title, None) when the partition has none of its runs: the grid of the figure stays
+    aligned. TS+LR is then drawn on the panels of subject clients (`datasize_figure`).
     """
     nets = [m for m in MODELS if m in set(t.model)]
     for c, suffix in PARTITIONS.items():
@@ -392,6 +510,9 @@ def _blocks(t: pd.DataFrame, keep_empty: bool = False):
             b = t[(t.model == m) & (t.clients == c)]
             if not b.empty or keep_empty:
                 yield MODELS[m] + suffix, (b if not b.empty else None)
+    b = t[(t.model == "tslr") & (t.clients == "subject")]
+    if not keep_empty and not b.empty:
+        yield "TS+LR", b
 
 
 def datasize_table(t: pd.DataFrame) -> List[str]:
@@ -412,7 +533,8 @@ def datasize_table(t: pd.DataFrame) -> List[str]:
             by_n = {r.N: r for _, r in g.iterrows()}
             cells = [_cell(by_n.get(n), n in by_n and by_n[n]["mean"] == best[n], n_max)
                      for n in ns]
-            norm = NORMS.get(nk, "") if h != "local" else {"bn": "BN", "nobn": "no BN"}[nk]
+            norm = (NORMS.get(nk, "") if h not in ("local", "pooled")
+                    else {"bn": "BN", "nobn": "no BN"}.get(nk, "--"))
             lines.append(f"{DS_HEADS[h]} & {norm} & " + " & ".join(cells) + " \\\\")
     lines += ["\\bottomrule", "\\end{tabular}"]
     return lines
@@ -429,13 +551,24 @@ def datasize_figure(t: pd.DataFrame, path: Path) -> bool:
     x_all = 2 * max(ns)
     ticks = ns + ([x_all] if has_all else [])
     labels = [f"{n:g}" for n in ns] + (["all"] if has_all else [])
+    tslr = t[(t.model == "tslr") & (t.clients == "subject")]
     panels, used = [], set()
     for title, sub in blocks:
         if sub is None:
             panels.append(None)
             continue
         series = []
-        for (h, nk), g in sub.groupby(["head", "normkey"]):
+        if "IID" not in title:                      # TS+LR on the subject panels
+            for h, g in tslr.groupby("head"):
+                g = g.sort_values("N")
+                series.append({"style": f"{TSLR_COLOUR[h]}, thick, mark=diamond*, "
+                                        "mark size=1.5pt",
+                               "x": [x_all if not np.isfinite(n) else n for n in g.N],
+                               "y": g["mean"].tolist(), "err_lo": g["se"].tolist(),
+                               "err_hi": g["se"].tolist()})
+                used.add(("tslr_" + h, ""))
+            sub = pd.concat([sub, tslr])
+        for (h, nk), g in sub[sub.model != "tslr"].groupby(["head", "normkey"]):
             g = g.sort_values("N")
             dash, mark = NORM_LINE[nk]
             series.append({"style": f"{HEAD_COLOUR[h]}, thick, {dash}, mark={mark}, "
@@ -453,6 +586,9 @@ def datasize_figure(t: pd.DataFrame, path: Path) -> bool:
                        "series": series})
     legend = [(DS_HEADS[h], f"{HEAD_COLOUR[h]}, line width=2pt")
               for h in DS_HEADS if any(u[0] == h for u in used)]
+    legend += [(CLASSICAL["tslr" + ("_pooled" if h == "pooled" else "")],
+                f"{c}, line width=2pt") for h, c in TSLR_COLOUR.items()
+               if ("tslr_" + h, "") in used]
     legend += [(NORMS[n], f"black!70, thick, {NORM_LINE[n][0]}, mark={NORM_LINE[n][1]}, "
                           "mark options={solid}")
                for n in NORMS if any(u[1] == n for u in used)]
@@ -465,15 +601,20 @@ def datasize_figure(t: pd.DataFrame, path: Path) -> bool:
 
 
 CAPTIONS = {
-    "tab_bn": "Batch-norm study: client mean test accuracy (\\%), mean $\\pm$ std over "
-              "the seeds, the number of seeds in brackets when runs diverged (left "
-              "out). Best mean of each row and network in bold. The centralised row is "
-              "the accuracy on the pooled test trials.",
-    "tab_bn_tests": "Batch-norm study, subject clients: paired comparisons over the "
-                    "subjects (accuracy of a subject averaged over its seeds). $\\Delta$: "
-                    "mean difference, with its Student 95\\,\\% interval; win: share of "
-                    "subjects improved; Wilcoxon signed-rank test, Holm within each "
-                    "network.",
+    "tab_bn": "Batch norm and personalisation baselines: test accuracy (\\%) averaged "
+              "over the subjects, mean $\\pm$ std over the seeds, the number of seeds "
+              "in brackets when runs diverged (left out). Best mean of each row and "
+              "network in bold. Shared head + FT: the shared head re-fitted by each "
+              "client after training. Centralised: one model trained on the pooled "
+              "trials, with one batch norm per subject (column BN) or one for all; each "
+              "centralised cell has the personal capacity of the federated cell of the "
+              "same column (FedPer: head per subject). Classical baselines: one value "
+              "for both networks.",
+    "tab_bn_tests": "Batch norm and personalisation baselines, subject clients: paired "
+                    "comparisons over the subjects (accuracy of a subject averaged over "
+                    "its seeds). $\\Delta$: mean difference, with its Student "
+                    "95\\,\\% interval; win: share of subjects improved; Wilcoxon "
+                    "signed-rank test, Holm within each network.",
     "tab_bn_clients_spdnet": "Batch-norm study, SPDNet, subject clients: test accuracy of "
                              "each subject (\\%). Best mean of each row in bold.",
     "tab_bn_clients_eegnet": "Batch-norm study, EEGNet, subject clients: test accuracy of "
@@ -483,10 +624,12 @@ CAPTIONS = {
                      "seed that stopped keeps its last value.",
     "tab_datasize": "Data quantity (every subject has $N$ trials per class): client mean "
                     "test accuracy (\\%). IID clients hold the same trials, dealt at "
-                    "random. Best mean of each column and block in bold.",
+                    "random. TS+LR: per subject, and pooled after re-centring each "
+                    "subject. Best mean of each column and block in bold.",
     "fig_datasize": "Data quantity: client mean test accuracy against $N$, mean and "
                     "standard error over the seeds. IID clients hold the same trials, "
-                    "dealt at random.",
+                    "dealt at random. Grey: TS+LR, per subject and pooled after "
+                    "re-centring each subject.",
 }
 
 
@@ -510,7 +653,11 @@ def document(out: Path, dataset: str) -> Path:
             continue
         lines.append(f"\\section{{{title}}}")
         for n in names:
-            caption = f"\\caption{{{captions[n]}}}"
+            text = captions[n]
+            if DAGGER in (out / f"{n}.tex").read_text():
+                text += (f" {DAGGER}: accuracy on the pooled test trials (run without "
+                         "per-subject accuracies).")
+            caption = f"\\caption{{{text}}}"
             if n.startswith("tab"):          # caption above a table, below a figure
                 lines += ["\\begin{table}[htbp]\\centering", caption,
                           "\\resizebox{\\ifdim\\width>\\linewidth\\linewidth\\else\\width\\fi}{!}"
@@ -551,7 +698,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         old.unlink()                    # a study without runs leaves no stale file
     details = []
 
-    bn = final_runs(root, a.dataset, ("bn", "bn_eegnet", "bn_pooled", "bn_pooled_eegnet"))
+    bn = _concat(final_runs(root, a.dataset, ("bn", "bn_eegnet", "pers", "pers_eegnet")),
+                 classical_runs(root, a.dataset))
     if bn is not None:
         _write(out / "tab_bn.tex", bn_table(bn_cells(bn)))
         det = client_details(bn)
@@ -567,7 +715,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         bn_rounds(bn, out / "fig_bn_rounds.tex")
 
     ds = final_runs(root, a.dataset, ("datasize", "datasize_eegnet", "datasize_iid",
-                                      "datasize_iid_eegnet"))
+                                      "datasize_iid_eegnet", "datasize_tslr"))
     if ds is not None:
         t = _datasize_rows(ds)
         _write(out / "tab_datasize.tex", datasize_table(t))
