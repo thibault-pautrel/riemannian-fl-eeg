@@ -13,10 +13,14 @@ guarantee on the transcript is unchanged (post-processing). The re-fitted head i
 computed from the raw records: it is not covered by the guarantee if it is published.
 
 Selection. The head is trained once to the largest budget of the epoch grid, and the
-states at the grid epochs are kept as candidates, for each weight decay. Each client
-keeps the candidate with the best validation accuracy, the loss breaking ties
+states at the grid epochs are kept as candidates, for each weight decay. The best
+candidate has the best validation accuracy, the loss breaking ties
 (`fl_head_refit_selection`). Ties go to the stronger weight decay and the shorter
-budget. A short grid keeps the selection noise low on small validation splits.
+budget. A short grid keeps the selection noise low on small validation splits. The
+client then keeps its starting head unless the best candidate has a strictly higher
+validation accuracy (`keep_rule`): the re-fit is a candidate among others, and
+"no re-fit" (0 epochs) is one of them. Without this option the re-fit replaced heads
+that were already good (IID clients) with worse ones.
 """
 
 from __future__ import annotations
@@ -91,6 +95,12 @@ def _loss_acc(model: nn.Module, loader, criterion: nn.Module,
     return total_loss / total, correct / total
 
 
+def keep_rule(val_before: float, val_refit: float) -> bool:
+    """True if the re-fitted head replaces the starting one: a strictly higher
+    validation accuracy. rfl/analysis/results.py applies it to runs made before it."""
+    return val_refit > val_before
+
+
 def _better(cand: Dict[str, Any], best: Dict[str, Any]) -> bool:
     """True if `cand` strictly beats `best`: higher accuracy, then lower loss.
 
@@ -159,6 +169,11 @@ def refit_head(client: Any, state_dict: Dict[str, torch.Tensor], criterion: nn.M
     for p in model.parameters():
         p.requires_grad_(id(p) in head_ids)
     model.eval()
+    keep: Dict[str, Any] = {}
+    if score:                                         # the starting head, 0 epochs
+        loss, acc = _loss_acc(model, client.val_loader, criterion, device)
+        keep = {"weight_decay": None, "epochs": 0, "val_loss": loss, "val_acc": acc,
+                "state": start}
 
     best: Dict[str, Any] = {}
     trace: List[Dict[str, Any]] = []
@@ -189,6 +204,11 @@ def refit_head(client: Any, state_dict: Dict[str, torch.Tensor], criterion: nn.M
                 if _better(cand, best):
                     best = cand
 
+    if keep:
+        trace.insert(0, {k: keep[k] for k in ("weight_decay", "epochs", "val_loss",
+                                              "val_acc")})
+        if not keep_rule(keep["val_acc"], best["val_acc"]):
+            best = keep
     with torch.no_grad():
         for p, p_best in zip(head, best["state"]):
             p.copy_(p_best)
@@ -197,6 +217,7 @@ def refit_head(client: Any, state_dict: Dict[str, torch.Tensor], criterion: nn.M
     model.train(was_training)
 
     return {"weight_decay": best["weight_decay"], "epochs": int(best["epochs"]),
+            "kept": int(best["epochs"]) == 0,
             "val_loss": best["val_loss"], "val_acc": best["val_acc"],
             "selection": selection, "trace": trace}
 

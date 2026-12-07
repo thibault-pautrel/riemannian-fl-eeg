@@ -29,10 +29,11 @@ Metrics
     estimand to compare arms with different clients (``--pooled``, K > 1). A
     centralised run's ``client_mean_acc`` is its ``subject_mean_acc``.
     ``refit_test_acc``, ``refit_test_f1``: test metrics after the head re-fit (NaN
-    without re-fit).
+    without re-fit), on the pooled test trials, as the run recorded them.
     ``reduced_val_acc``, ``reduced_test_acc``, ``reduced_refit_test_acc``: mean over the
     reduced clients (rfl/data/reduction.py) of their own accuracies; every client when
-    none is reduced (federated runs). With ``--reduced-subjects K`` these are the
+    none is reduced (federated runs). The re-fit keeps a client's head unless it raises
+    its validation accuracy (``refit_client_accs``). With ``--reduced-subjects K`` these are the
     clients with little data. When clients hold several subjects (and the run recorded
     ``fl_info.reduced_subjects``), ``reduced_test_acc`` is the mean over the reduced
     subjects themselves. ``n_per_class`` (calibration trials per class, NaN: all)
@@ -192,6 +193,24 @@ def subject_accs(res: Dict[str, Any]) -> Dict[int, float]:
     return out
 
 
+def refit_client_accs(res: Dict[str, Any]) -> List[Optional[float]]:
+    """Test accuracy of each client after the head re-fit, the client keeping its
+    starting head unless the re-fit raises its validation accuracy
+    (rfl/federated/personalization.py:keep_rule). Runs made before that rule recorded
+    the re-fitted head in every case: the rule is applied here, from the validation and
+    test accuracies of each client before and after. [] without re-fit."""
+    from rfl.federated.personalization import keep_rule
+    pers = res.get("personalized_metrics") or {}
+    after = pers.get("personalized_per_client_test_acc") or []
+    final = res.get("final_metrics") or {}
+    vb, va = final.get("per_client_val_acc"), pers.get("personalized_per_client_val_acc")
+    tb = final.get("per_client_test_acc")
+    if not (vb and va and tb) or not len(vb) == len(va) == len(tb) == len(after):
+        return list(after)
+    return [a if a is None or b is None or keep_rule(v0, v1) else b
+            for a, b, v0, v1 in zip(after, tb, vb, va)]
+
+
 def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
     cfg = r.get("config") or {}
     final = r.get("final_metrics") or {}
@@ -252,7 +271,7 @@ def _federated_row(r: Dict[str, Any]) -> Dict[str, Any]:
         "refit_test_f1": _num(pers.get("personalized_test_f1")),
         "reduced_val_acc": on_reduced(final.get("per_client_val_acc")),
         "reduced_test_acc": reduced_test,
-        "reduced_refit_test_acc": on_reduced(pers.get("personalized_per_client_test_acc")),
+        "reduced_refit_test_acc": on_reduced(refit_client_accs(r)),
         "C": _num(dp.get("C")),
         "sigma": _num(dp.get("sigma")),
         "mu0": _num(dp.get("mu0")),
@@ -447,8 +466,7 @@ def subject_rows(df: pd.DataFrame) -> pd.DataFrame:
                   "reduced": (int(s) in red_subs) if red_subs else True}
                  for s, a in (final.get("per_subject_test_acc") or {}).items()
                  if a is not None]
-        refit = ((res.get("personalized_metrics") or {})
-                 .get("personalized_per_client_test_acc") or [])
+        refit = refit_client_accs(res)
         red = set(info.get("reduced_clients") or range(len(acc)))
         for i, a in enumerate(acc):
             if a is None or i >= len(subjects) or len(subjects[i]) != 1:

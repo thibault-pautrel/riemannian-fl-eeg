@@ -306,14 +306,33 @@ def test_refit_changes_the_head_only(kw, dp):
                              weight_decays=(0.0, 1e-3), verbose=False)
     for k, v in state.items():                                     # nothing sent back
         assert torch.equal(server.global_state_dict[k], v)
-    for c, h in zip(clients, heads):
-        assert not torch.equal(_head(c), h)
+    for c, h, f in zip(clients, heads, out["personalized_fits"]):
+        assert torch.equal(_head(c), h) == f["kept"]      # a kept head is the start
         assert torch.equal(c.local_model.bimap.weight, state["bimap.weight"])
         assert c.local_model.bimap.weight.requires_grad == (not cfg.freeze_trunk)
     assert len(out["personalized_fits"]) == len(clients)
-    assert all(f["epochs"] in (2, 4) and len(f["trace"]) == 4
-               for f in out["personalized_fits"])
+    # The starting head (0 epochs), then 2 budgets x 2 weight decays.
+    assert all(f["epochs"] in (0, 2, 4) and len(f["trace"]) == 5
+               and f["trace"][0]["epochs"] == 0 for f in out["personalized_fits"])
     assert 0.0 <= out["personalized_test_acc"] <= 1.0
+
+
+def test_refit_keeps_the_head_unless_the_validation_improves():
+    """A re-fit that cannot move the head (lr 0) ties with the starting head: the client
+    keeps it. The analysis applies the same rule to runs made before it."""
+    from rfl.analysis.results import refit_client_accs
+    from rfl.federated.personalization import refit_head
+    cfg = _cfg("spdnet", fl_head_refit_epochs="1,2")
+    clients, server = _federation(cfg)
+    start = _head(clients[0]).clone()
+    fit = refit_head(clients[0], server.global_state_dict, CRIT, torch.device("cpu"),
+                     lr=0.0, epoch_grid=(1, 2), weight_decays=(0.0,))
+    assert fit["kept"] and fit["epochs"] == 0 and torch.equal(_head(clients[0]), start)
+    res = {"final_metrics": {"per_client_val_acc": [0.6, 0.5, 0.7],
+                             "per_client_test_acc": [0.61, 0.52, 0.73]},
+           "personalized_metrics": {"personalized_per_client_val_acc": [0.6, 0.55, 0.65],
+                                    "personalized_per_client_test_acc": [0.4, 0.5, 0.3]}}
+    assert refit_client_accs(res) == [0.61, 0.5, 0.73]
 
 
 def test_refit_applies_the_eegnet_max_norm():

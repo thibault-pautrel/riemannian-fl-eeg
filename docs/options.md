@@ -9,7 +9,7 @@
 |---|---|
 | `--local-fc` | personal head (FedPer), only the trunk is aggregated |
 | `--local-head-mode frozen` | the personal head stays at its initialisation (use with a re-fit) |
-| `--head-refit-epochs 25,50,100` | after training, each client re-fits its head, candidate chosen on its validation data |
+| `--head-refit-epochs 25,50,100` | after training, each client re-fits its head, candidate chosen on its validation data; the client keeps its head unless the best candidate raises its validation accuracy |
 | `--local-only` | no aggregation, each client trains alone |
 | `--freeze-trunk` | the trunk stays at its random initialisation (random-feature control) |
 | `--no-fedbn` | share the normalisation layers (default: kept on each client, FedBN) |

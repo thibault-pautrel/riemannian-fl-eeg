@@ -26,8 +26,8 @@ runs:
     results.tex, results.pdf   one document with all of them (pdf when pdflatex is found)
 
 Rows of tab_bn. With subject clients: Local, FedPer, FedRep, Shared head, Shared head +
-FT (the shared head of the batch-norm study re-fitted by each client after training:
-FedAvg + fine-tuning), FedBS and Ditto. Centralised: one model on the pooled training
+FT (the shared head of the batch-norm study re-fitted by each client after training,
+kept only when it raises the client's validation accuracy: FedAvg + fine-tuning), FedBS and Ditto. Centralised: one model on the pooled training
 trials, with a shared head or a head per subject, and one batch norm per subject
 (column "BN (FedBN)") or one for all (column "shared BN"). Each centralised cell has the
 personal capacity of the federated cell above it (FedPer + FedBN and the head per
@@ -67,7 +67,7 @@ import numpy as np
 import pandas as pd
 
 from rfl.analysis import datasize as D
-from rfl.analysis.results import load_runs
+from rfl.analysis.results import load_runs, refit_client_accs
 from rfl.analysis.tikz import grid_figure
 
 MODELS = {"spdnet": "SPDNet", "eegnet": "EEGNet"}
@@ -279,8 +279,7 @@ def client_details(df: pd.DataFrame) -> pd.DataFrame:
         if len(acc) == 1 and per_subject:        # one client of every subject (pooled)
             subjects = [[s] for s in per_subject]
             acc = list(per_subject.values())
-        refit = (res.get("personalized_metrics") or {}).get(
-            "personalized_per_client_test_acc") or []
+        refit = refit_client_accs(res)
         classical = r.model in ("tslr", "mdm")
         base = {"arm": r.arm, "model": r.model, "arch": r.arch, "clients": r.clients,
                 "scope": r.scope, "n_per_class": r.n_per_class, "seed": r.seed,
@@ -605,7 +604,7 @@ CAPTIONS = {
               "over the subjects, mean $\\pm$ std over the seeds, the number of seeds "
               "in brackets when runs diverged (left out). Best mean of each row and "
               "network in bold. Shared head + FT: the shared head re-fitted by each "
-              "client after training. Centralised: one model trained on the pooled "
+              "client after training, when the re-fit raises its validation accuracy. Centralised: one model trained on the pooled "
               "trials, with one batch norm per subject (column BN) or one for all; each "
               "centralised cell has the personal capacity of the federated cell of the "
               "same column (FedPer: head per subject). Classical baselines: one value "
