@@ -59,6 +59,9 @@ def parse_arm(arm: str) -> Dict[str, Optional[str]]:
 def family(model: str, scope: str) -> str:
     """Paradigm, model and head of a curve (its colour in the figure)."""
     m = MODELS.get(model, model)
+    if str(scope).startswith("central"):         # --pooled (plans/mi_datasize_pooled.py)
+        head = "head per subject" if "hsubject" in str(scope) else "shared head"
+        return f"Centralised · {m} · {head}"
     if scope == "pooled":
         return f"Pooled re-centred · {m} (not federated)"
     if scope == "local":
@@ -70,6 +73,8 @@ def norm_name(model: str, scope: str, norm: Optional[str]) -> str:
     """Normalisation of a curve (its line style in the figure)."""
     if model == "tslr" or norm is None:
         return ""
+    if str(scope).startswith("central") and norm == "bn":
+        return "BN per subject"
     if scope == "local":
         return "BN" if norm == "bn" else "no BN"
     return NORMS.get(norm, norm)
@@ -116,9 +121,11 @@ def table(df: pd.DataFrame) -> pd.DataFrame:
 
 # Colour: paradigm and head. Line and marker: normalisation.
 FAMILY_ORDER = ("Local · TS+LR", "Pooled re-centred", "Local", "shared head, re-fitted",
-                "shared head", "personal head")
-FAMILY_COLORS = ("#52514e", "#a3a29c", "#eb6834", "#eda100", "#2a78d6", "#1baf7a")
+                "head per subject", "Centralised", "shared head", "personal head")
+FAMILY_COLORS = ("#52514e", "#a3a29c", "#eb6834", "#eda100", "#7b4ea3", "#b79fd0",
+                 "#2a78d6", "#1baf7a")
 NORM_STYLES = {"": ("-", "D"), "FedBN": ("-", "o"), "BN": ("-", "o"),
+               "BN per subject": ("-", "o"),
                "shared BN": ("--", "s"), "no BN": (":", "^")}
 
 

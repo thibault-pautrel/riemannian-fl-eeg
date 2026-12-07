@@ -675,3 +675,38 @@ def test_fedbs_options_are_checked_before_the_inert_rules():
                 ["--bn-scope", "shared"]):
         with pytest.raises(SystemExit):
             check_command(base + bad)
+
+
+def test_datasize_pooled_plans_build_valid_commands(monkeypatch, tmp_path):
+    """The centralised arms of the data quantity: two per scenario and network, one
+    client of every subject, named so that the analysis reads norm and scenario."""
+    import importlib
+    import sys
+
+    import rfl.experiments.plans.mi_spdnet_bn as bn
+    from rfl.analysis.datasize import parse_arm
+    from rfl.experiments import run_federated_experiment as rf
+    monkeypatch.setenv("RFL_RESULTS", str(tmp_path))
+    monkeypatch.setattr(bn, "calibrated", lambda: (
+        "--hidden-dims", "16", "--use-batch-norm", "--reeig-percentile", "15",
+        "--bn-momentum", "0.1"))
+    import rfl.experiments.analyze_covariances as ac
+    monkeypatch.setattr(ac, "floors_for", lambda *a, **k: "0.01")
+    for name in ("mi_datasize_pooled", "mi_datasize_pooled_eegnet"):
+        sys.modules.pop(f"rfl.experiments.plans.{name}", None)
+    spd = importlib.import_module("rfl.experiments.plans.mi_datasize_pooled")
+    eeg = importlib.import_module("rfl.experiments.plans.mi_datasize_pooled_eegnet")
+    assert len(spd.PIPELINE) == 2
+    for plan, model in ((spd, "spdnet"), (eeg, "eegnet")):
+        jobs = plan.STAGES["sweep1"]()
+        arms = {j.arm for j in jobs}
+        assert len(arms) == 2 * len(spd.SCENARIOS)
+        for arm in arms:
+            p = parse_arm(arm)
+            assert p["norm"] == "bn" and p["scenario"] in {s[0] for s in spd.SCENARIOS}
+            j = next(j for j in jobs if j.arm == arm)
+            args = j.runner_args()
+            assert "--pooled" in args and "--bn-recalibrate" in args
+            assert ("--head-scope" in args) == ("_hsubj_" in arm)
+            assert not any(a.startswith("--head-refit") for a in args)
+            rf.check_command(args + ["--save-dir", str(tmp_path / "x")])

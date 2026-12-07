@@ -103,6 +103,22 @@ def _classical(root, rng):
                             "train_trials_per_class": n}, list(rng.uniform(0.3, 0.7, 3)))
 
 
+def _datasize_pooled(root, rng):
+    """The centralised arms of the data quantity (plans/mi_datasize_pooled.py)."""
+    for model in ("spdnet", "eegnet"):
+        plan = "mi_DS_datasize_pooled" + ("_eegnet" if model == "eegnet" else "")
+        net = ({"model_type": "eegnet", "eegnet_norm_type": "batch"} if model == "eegnet"
+               else {"model_type": "spdnet", "spdnet_hidden_dims": "4",
+                     "spdnet_reeig_percentile": 15, "spdnet_use_batch_norm": True})
+        for arm, head in (("pooled_hsubj_bn", {"fl_head_scope": "subject"}), ("pooled_bn", {})):
+            for n in (5, 10, None):
+                for seed in (1, 2, 3):
+                    _run(root, plan, f"fed_{model}_x_shared_{arm}_{f'U{n}' if n else 'full'}",
+                         seed, {**net, **head, "fl_pooled": True, "fl_bn_scope": "subject",
+                                "train_trials_per_class": n},
+                         list(rng.uniform(0.3, 0.7, 3)), pooled=True)
+
+
 def test_paper_writes_every_table_and_figure(tmp_path):
     _fake(tmp_path / "res", np.random.default_rng(0))
     out = tmp_path / "out"
@@ -141,6 +157,7 @@ def test_paper_baselines(tmp_path):
     rng = np.random.default_rng(1)
     _fake(tmp_path / "res", rng)
     _classical(tmp_path / "res", rng)
+    _datasize_pooled(tmp_path / "res", rng)
     out = tmp_path / "out"
     paper.main(["DS", "--results", str(tmp_path / "res"), "--out", str(out)])
     bn = (out / "tab_bn.tex").read_text()
@@ -159,7 +176,8 @@ def test_paper_baselines(tmp_path):
     det = __import__("pandas").read_csv(out / "clients.csv")
     assert {"fedrep", "fedbs", "ditto", "ft", "central", "central_hsubject", "tslr",
             "tslr_pooled", "mdm"} <= set(det["head"])
-    assert len(det[(det["head"] == "central_hsubject") & (det.model == "spdnet")]) == 2 * 3 * 3
+    assert len(det[(det["head"] == "central_hsubject") & (det.model == "spdnet")
+                   & (det.study == "bn")]) == 2 * 3 * 3
     tests = (out / "tab_bn_tests.tex").read_text()
     for arm in ("Centralised, head per subject, BN per subject", "FedRep, BN (FedBN)",
                 "TS+LR, per subject", "MDM, per subject", "Shared head + FT, BN (FedBN)"):
@@ -170,3 +188,8 @@ def test_paper_baselines(tmp_path):
     assert "& 3 &" not in ds
     fig = (out / "fig_datasize.tex").read_text()
     assert fig.count("rflTSLR,") == 2 * 1 + 1 and "TS+LR, per subject" in fig
+    # The centralised arms of the data quantity, in the blocks of the subject clients.
+    spd = ds.split("\\emph{SPDNet}")[1].split("\\midrule")[0]
+    assert "Centralised, head per subject & BN per subject &" in spd
+    assert "Centralised, shared head & BN per subject &" in spd
+    assert "rflCentralH, thick" in fig and "Centralised, head per subject" in fig

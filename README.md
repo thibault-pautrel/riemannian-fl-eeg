@@ -87,6 +87,7 @@ within 3000 rounds, and the model of the lowest validation loss is reported.
 | `mi_spdnet_bn` | Should the SPD batch norm of federated SPDNet stay on each client or be shared? |
 | `mi_eegnet_bn` | The same for EEGNet |
 | `mi_datasize` (`_eegnet`, `_tslr`) | From how many trials per class does federation beat local training? |
+| `mi_datasize_pooled` (`_eegnet`) | The same question against centralised training of the same personal capacity (head and batch norm per subject, or batch norm per subject) |
 | `mi_study` | All of them, for one dataset |
 | `mi_agg` (`_calib`) | How do the Stiefel aggregation rules interact with the client partition, the participation and the number of local epochs (two-block SPDNet, FedPer + FedBN)? |
 | `mi_spdnet_bn_pooled`, `mi_eegnet_bn_pooled` | Centralised reference of the batch-norm study: all subjects pooled, statistics per subject |

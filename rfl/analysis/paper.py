@@ -86,8 +86,10 @@ NORMS = {"nobn": "no BN", "bn": "BN (FedBN)", "shared": "shared BN"}
 DAGGER = "$^\\dagger$"
 # Colour: paradigm and head. Line and mark: normalisation.
 COLOURS = {"rflLocal": "EB6834", "rflShared": "2A78D6", "rflFedper": "1BAF7A",
-           "rflTSLR": "52514E", "rflTSLRpooled": "A3A29C"}
-HEAD_COLOUR = {"local": "rflLocal", "fedper": "rflFedper", "shared": "rflShared"}
+           "rflTSLR": "52514E", "rflTSLRpooled": "A3A29C",
+           "rflCentralH": "7B4EA3", "rflCentral": "B79FD0"}
+HEAD_COLOUR = {"local": "rflLocal", "fedper": "rflFedper", "shared": "rflShared",
+               "central_hsubject": "rflCentralH", "central": "rflCentral"}
 NORM_LINE = {"bn": ("solid", "*"), "shared": ("dashed", "square*"),
              "nobn": ("densely dotted", "triangle*"), "": ("solid", "diamond*")}
 
@@ -472,12 +474,15 @@ def _datasize_rows(df: pd.DataFrame) -> pd.DataFrame:
             return "local"
         if f.startswith("Pooled"):
             return "pooled"
+        if f.startswith("Centralised"):
+            return "central_hsubject" if f.endswith("head per subject") else "central"
         return "refit" if "re-fitted" in f else "shared" if "shared head" in f else "fedper"
 
     t["head"] = t.family.map(head)
     t = t[t["head"] != "refit"]                 # the shared head is reported as trained
-    t["normkey"] = t.norm.map({"": "", "BN": "bn", "FedBN": "bn", "shared BN": "shared",
-                               "no BN": "nobn"})
+    t["normkey"] = t.norm.map({"": "", "BN": "bn", "FedBN": "bn", "BN per subject": "bn",
+                               "shared BN": "shared", "no BN": "nobn"})
+    t.loc[t.clients == "pooled", "clients"] = "subject"   # next to the subject clients
     nets = t.model.isin(list(MODELS))
     if nets.any():                              # TS+LR at the N of the networks only
         t = t[nets | t.N.isin(set(t.N[nets]))]
@@ -485,7 +490,8 @@ def _datasize_rows(df: pd.DataFrame) -> pd.DataFrame:
 
 
 DS_HEADS = {"local": "Local", "pooled": "Pooled, re-centred", "fedper": "FedPer",
-            "shared": "Shared head"}
+            "shared": "Shared head", "central_hsubject": "Centralised, head per subject",
+            "central": "Centralised, shared head"}
 NORM_ORDER = ["", "nobn", "bn", "shared"]
 TSLR_COLOUR = {"local": "rflTSLR", "pooled": "rflTSLRpooled"}
 
@@ -532,7 +538,8 @@ def datasize_table(t: pd.DataFrame) -> List[str]:
             by_n = {r.N: r for _, r in g.iterrows()}
             cells = [_cell(by_n.get(n), n in by_n and by_n[n]["mean"] == best[n], n_max)
                      for n in ns]
-            norm = (NORMS.get(nk, "") if h not in ("local", "pooled")
+            norm = ("BN per subject" if h.startswith("central")
+                    else NORMS.get(nk, "") if h not in ("local", "pooled")
                     else {"bn": "BN", "nobn": "no BN"}.get(nk, "--"))
             lines.append(f"{DS_HEADS[h]} & {norm} & " + " & ".join(cells) + " \\\\")
     lines += ["\\bottomrule", "\\end{tabular}"]
@@ -623,8 +630,11 @@ CAPTIONS = {
                      "seed that stopped keeps its last value.",
     "tab_datasize": "Data quantity (every subject has $N$ trials per class): client mean "
                     "test accuracy (\\%). IID clients hold the same trials, dealt at "
-                    "random. TS+LR: per subject, and pooled after re-centring each "
-                    "subject. Best mean of each column and block in bold.",
+                    "random. Centralised: one model on the pooled trials, with a batch "
+                    "norm per subject and a head per subject (capacity of FedPer + "
+                    "FedBN) or a shared head (capacity of the shared head + FedBN). "
+                    "TS+LR: per subject, and pooled after re-centring each subject. "
+                    "Best mean of each column and block in bold.",
     "fig_datasize": "Data quantity: client mean test accuracy against $N$, mean and "
                     "standard error over the seeds. IID clients hold the same trials, "
                     "dealt at random. Grey: TS+LR, per subject and pooled after "
@@ -713,7 +723,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 _write(out / f"tab_bn_clients_{m}.tex", lines)
         bn_rounds(bn, out / "fig_bn_rounds.tex")
 
-    ds = final_runs(root, a.dataset, ("datasize", "datasize_eegnet", "datasize_iid",
+    ds = final_runs(root, a.dataset, ("datasize", "datasize_eegnet", "datasize_pooled",
+                                      "datasize_pooled_eegnet", "datasize_iid",
                                       "datasize_iid_eegnet", "datasize_tslr"))
     if ds is not None:
         t = _datasize_rows(ds)
