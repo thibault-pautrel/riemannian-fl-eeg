@@ -2,9 +2,13 @@
 \toprule
 Net. & Arm & vs & $\Delta$ (pp) & 95\,\% CI & win & $p_\mathrm{Holm}$ \\
 \midrule
-SPDNet & FedPer, BN (FedBN) & Local, BN (FedBN) & -0.5 & $\pm$1.0 & 0.33 & 0.203 \\
-SPDNet & Shared head, BN (FedBN) & Local, BN (FedBN) & -13.6 & $\pm$5.5 & 0.00 & \textbf{0.008} \\
+SPDNet & FedPer, BN (FedBN) & Local, BN (FedBN) & -0.5 & $\pm$1.0 & 0.33 & 0.406 \\
+SPDNet & Shared head, BN (FedBN) & Local, BN (FedBN) & -13.6 & $\pm$5.5 & 0.00 & \textbf{0.016} \\
+SPDNet & FedPer, BN (FedBN) & Shared head + FT, BN (FedBN) & +0.5 & $\pm$1.6 & 0.56 & 0.570 \\
+SPDNet & FedPer, BN (FedBN) & TS+LR, per subject & -2.0 & $\pm$1.7 & 0.22 & 0.059 \\
 EEGNet & FedPer, BN (FedBN) & Local, BN (FedBN) & -4.4 & $\pm$4.3 & 0.22 & 0.074 \\
-EEGNet & Shared head, BN (FedBN) & Local, BN (FedBN) & -6.8 & $\pm$4.2 & 0.11 & \textbf{0.016} \\
+EEGNet & Shared head, BN (FedBN) & Local, BN (FedBN) & -6.8 & $\pm$4.2 & 0.11 & \textbf{0.031} \\
+EEGNet & FedPer, BN (FedBN) & Shared head + FT, BN (FedBN) & +8.1 & $\pm$7.0 & 0.78 & \textbf{0.039} \\
+EEGNet & FedPer, BN (FedBN) & TS+LR, per subject & -10.5 & $\pm$4.3 & 0.11 & \textbf{0.031} \\
 \bottomrule
 \end{tabular}

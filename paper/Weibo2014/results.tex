@@ -9,11 +9,11 @@
 \maketitle
 \section{Batch norm}
 \begin{table}[htbp]\centering
-\caption{Batch-norm study: client mean test accuracy (\%), mean $\pm$ std over the seeds, the number of seeds in brackets when runs diverged (left out). Best mean of each row and network in bold. The centralised row is the accuracy on the pooled test trials.}
+\caption{Batch norm and personalisation baselines: test accuracy (\%) averaged over the subjects, mean $\pm$ std over the seeds, the number of seeds in brackets when runs diverged (left out). Best mean of each row and network in bold. Shared head + FT: the shared head re-fitted by each client after training. Centralised: one model trained on the pooled trials, with one batch norm per subject (column BN) or one for all; each centralised cell has the personal capacity of the federated cell of the same column (FedPer: head per subject). Classical baselines: one value for both networks. $^\dagger$: accuracy on the pooled test trials (run without per-subject accuracies).}
 \resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_bn}}
 \end{table}
 \begin{table}[htbp]\centering
-\caption{Batch-norm study, subject clients: paired comparisons over the subjects (accuracy of a subject averaged over its seeds). $\Delta$: mean difference, with its Student 95\,\% interval; win: share of subjects improved; Wilcoxon signed-rank test, Holm within each network.}
+\caption{Batch norm and personalisation baselines, subject clients: paired comparisons over the subjects (accuracy of a subject averaged over its seeds). $\Delta$: mean difference, with its Student 95\,\% interval; win: share of subjects improved; Wilcoxon signed-rank test, Holm within each network.}
 \resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_bn_tests}}
 \end{table}
 \begin{table}[htbp]\centering
@@ -31,12 +31,12 @@
 \clearpage
 \section{Data quantity}
 \begin{table}[htbp]\centering
-\caption{Data quantity (every subject has $N$ trials per class): client mean test accuracy (\%). IID clients hold the same trials, dealt at random. Best mean of each column and block in bold.}
+\caption{Data quantity (every subject has $N$ trials per class): client mean test accuracy (\%). IID clients hold the same trials, dealt at random. TS+LR: per subject, and pooled after re-centring each subject. Best mean of each column and block in bold.}
 \resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_datasize}}
 \end{table}
 \begin{figure}[htbp]\centering
 \input{fig_datasize}
-\caption{Data quantity: client mean test accuracy against $N$, mean and standard error over the seeds. IID clients hold the same trials, dealt at random.}
+\caption{Data quantity: client mean test accuracy against $N$, mean and standard error over the seeds. IID clients hold the same trials, dealt at random. Grey: TS+LR, per subject and pooled after re-centring each subject.}
 \end{figure}
 \clearpage
 \end{document}

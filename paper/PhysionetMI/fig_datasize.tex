@@ -8,6 +8,8 @@
 \providecolor{rflLocal}{HTML}{EB6834}
 \providecolor{rflShared}{HTML}{2A78D6}
 \providecolor{rflFedper}{HTML}{1BAF7A}
+\providecolor{rflTSLR}{HTML}{52514E}
+\providecolor{rflTSLRpooled}{HTML}{A3A29C}
 \begin{tikzpicture}
 \begin{groupplot}[
   group style={group size=2 by 1, horizontal sep=1.6cm, vertical sep=1.9cm},
@@ -19,6 +21,18 @@
   legend cell align=left,
 ]
 \nextgroupplot[title={SPDNet}, xlabel={trials per class and subject}, ylabel={test accuracy (\%)}, ymin=30, ymax=55, xtick={3,5,10,20}, xticklabels={3,5,10,all}, minor xtick={}, xmode=log, ymode=linear, xmin=2.30769, xmax=26, legend to name=datasizelegend]
+\addplot+[rflTSLR, thick, mark=diamond*, mark size=1.5pt, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,36.5161) += (0,0.432396) -= (0,0.432396)
+  (5,41.1184) += (0,0.329987) -= (0,0.329987)
+  (10,48.0744) += (0,0.339004) -= (0,0.339004)
+  (20,53.0951) += (0,0.246616) -= (0,0.246616)
+};
+\addplot+[rflTSLRpooled, thick, mark=diamond*, mark size=1.5pt, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,41.7136) += (0,0.384716) -= (0,0.384716)
+  (5,44.4555) += (0,0.295826) -= (0,0.295826)
+  (10,48.1157) += (0,0.3732) -= (0,0.3732)
+  (20,50.4744) += (0,0.234627) -= (0,0.234627)
+};
 \addplot+[rflFedper, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
   (3,35.9274) += (0,0.356319) -= (0,0.356319)
   (5,41.3484) += (0,0.513027) -= (0,0.513027)
@@ -55,11 +69,27 @@
 \addlegendentry{FedPer}
 \addlegendimage{rflShared, line width=2pt}
 \addlegendentry{Shared head}
+\addlegendimage{rflTSLR, line width=2pt}
+\addlegendentry{TS+LR, per subject}
+\addlegendimage{rflTSLRpooled, line width=2pt}
+\addlegendentry{TS+LR, pooled (re-centred)}
 \addlegendimage{black!70, thick, solid, mark=*, mark options={solid}}
 \addlegendentry{BN (FedBN)}
 \addlegendimage{black!70, thick, dashed, mark=square*, mark options={solid}}
 \addlegendentry{shared BN}
-\nextgroupplot[title={EEGNet}, xlabel={trials per class and subject}, ylabel={test accuracy (\%)}, ymin=20, ymax=45, xtick={3,5,10,20}, xticklabels={3,5,10,all}, minor xtick={}, xmode=log, ymode=linear, xmin=2.30769, xmax=26]
+\nextgroupplot[title={EEGNet}, xlabel={trials per class and subject}, ylabel={test accuracy (\%)}, ymin=20, ymax=55, xtick={3,5,10,20}, xticklabels={3,5,10,all}, minor xtick={}, xmode=log, ymode=linear, xmin=2.30769, xmax=26]
+\addplot+[rflTSLR, thick, mark=diamond*, mark size=1.5pt, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,36.5161) += (0,0.432396) -= (0,0.432396)
+  (5,41.1184) += (0,0.329987) -= (0,0.329987)
+  (10,48.0744) += (0,0.339004) -= (0,0.339004)
+  (20,53.0951) += (0,0.246616) -= (0,0.246616)
+};
+\addplot+[rflTSLRpooled, thick, mark=diamond*, mark size=1.5pt, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,41.7136) += (0,0.384716) -= (0,0.384716)
+  (5,44.4555) += (0,0.295826) -= (0,0.295826)
+  (10,48.1157) += (0,0.3732) -= (0,0.3732)
+  (20,50.4744) += (0,0.234627) -= (0,0.234627)
+};
 \addplot+[rflFedper, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
   (3,24.7666) += (0,0.340754) -= (0,0.340754)
   (5,26.2804) += (0,0.539358) -= (0,0.539358)
