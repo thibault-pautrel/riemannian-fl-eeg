@@ -33,8 +33,11 @@ trials, with a shared head or a head per subject, and one batch norm per subject
 personal capacity of the federated cell above it (FedPer + FedBN and the head per
 subject with a batch norm per subject, and so on): their difference is the cost of the
 federation. The shared head with a shared batch norm is the centralised run of the
-batch-norm study. Classical: TS+LR per subject, TS+LR pooled (re-centred) and MDM per
-subject, in one cell across the networks.
+batch-norm study. Classical, in one cell across the networks: TS+LR local (one model per
+subject) and TS+LR centralised (each subject re-centred on its Riemannian mean, then one
+logistic regression on the trials of every subject: the classical counterpart of the
+centralised shared head with a batch norm per subject). MDM (mi_pers_classical) is in
+clients.csv only.
 
 Every accuracy of tab_bn is the mean over the subjects of their own test accuracy
 (client_mean_acc, subject_mean_acc), so that the federated, centralised and classical
@@ -71,8 +74,8 @@ from rfl.analysis.results import load_runs, refit_client_accs
 from rfl.analysis.tikz import grid_figure
 
 MODELS = {"spdnet": "SPDNet", "eegnet": "EEGNet"}
-CLASSICAL = {"tslr": "TS+LR, per subject", "tslr_pooled": "TS+LR, pooled (re-centred)",
-             "mdm": "MDM, per subject"}
+CLASSICAL = {"tslr": "TS+LR, local",
+             "tslr_pooled": "TS+LR, centralised (re-centred per subject)"}
 HEADS = {"local": "Local", "fedper": "FedPer", "fedrep": "FedRep", "shared": "Shared head",
          "ft": "Shared head + FT", "fedbs": "FedBS", "ditto": "Ditto",
          "central": "Shared head", "central_hsubject": "Head per subject", **CLASSICAL}
@@ -303,7 +306,7 @@ def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
     normalisation against no batch norm for the same head. Cost of the federation: each
     federated arm against the centralised arm of the same personal capacity.
     Baselines: FedPer + FedBN against FedRep, the re-fitted shared head, FedBS, Ditto,
-    TS+LR and MDM. A subject's accuracy is averaged over its seeds; Wilcoxon signed-rank
+    and TS+LR local and centralised. A subject's accuracy is averaged over its seeds; Wilcoxon signed-rank
     over the subjects, Student 95 % interval of the mean difference, Holm within each
     network (the classical baselines are compared with each network)."""
     from scipy.stats import t as student, wilcoxon
@@ -324,7 +327,7 @@ def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
               (("fedper", "shared"), ("central_hsubject", "shared"))]
     pairs += [(("fedper", "bn"), b) for b in (("fedrep", "bn"), ("ft", "bn"), ("fedbs", "bn"),
                                              ("ditto", "bn"), ("tslr", "nobn"),
-                                             ("mdm", "nobn"))]
+                                             ("tslr_pooled", "nobn"))]
     rows = []
     for m in MODELS:
         group = []
@@ -489,7 +492,8 @@ def _datasize_rows(df: pd.DataFrame) -> pd.DataFrame:
     return t
 
 
-DS_HEADS = {"local": "Local", "pooled": "Pooled, re-centred", "fedper": "FedPer",
+DS_HEADS = {"local": "Local", "pooled": "Centralised, re-centred per subject",
+            "fedper": "FedPer",
             "shared": "Shared head", "central_hsubject": "Centralised, head per subject",
             "central": "Centralised, shared head"}
 NORM_ORDER = ["", "nobn", "bn", "shared"]
@@ -614,8 +618,10 @@ CAPTIONS = {
               "client after training, when the re-fit raises its validation accuracy. Centralised: one model trained on the pooled "
               "trials, with one batch norm per subject (column BN) or one for all; each "
               "centralised cell has the personal capacity of the federated cell of the "
-              "same column (FedPer: head per subject). Classical baselines: one value "
-              "for both networks.",
+              "same column (FedPer: head per subject). TS+LR, one value for both "
+              "networks: local (one model per subject), and centralised (each subject "
+              "re-centred on its Riemannian mean, then one logistic regression on the "
+              "trials of every subject).",
     "tab_bn_tests": "Batch norm and personalisation baselines, subject clients: paired "
                     "comparisons over the subjects (accuracy of a subject averaged over "
                     "its seeds). $\\Delta$: mean difference, with its Student "
@@ -633,11 +639,11 @@ CAPTIONS = {
                     "random. Centralised: one model on the pooled trials, with a batch "
                     "norm per subject and a head per subject (capacity of FedPer + "
                     "FedBN) or a shared head (capacity of the shared head + FedBN). "
-                    "TS+LR: per subject, and pooled after re-centring each subject. "
+                    "TS+LR: local, and centralised after re-centring each subject. "
                     "Best mean of each column and block in bold.",
     "fig_datasize": "Data quantity: client mean test accuracy against $N$, mean and "
                     "standard error over the seeds. IID clients hold the same trials, "
-                    "dealt at random. Grey: TS+LR, per subject and pooled after "
+                    "dealt at random. Grey: TS+LR, local and centralised after "
                     "re-centring each subject.",
 }
 
