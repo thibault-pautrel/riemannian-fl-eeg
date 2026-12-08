@@ -162,8 +162,9 @@ def test_paper_baselines(tmp_path):
     paper.main(["DS", "--results", str(tmp_path / "res"), "--out", str(out)])
     bn = (out / "tab_bn.tex").read_text()
     for row in ("FedRep", "FedBS", "Ditto", "Shared head + FT", "Head per subject",
-                "TS+LR, per subject", "TS+LR, pooled (re-centred)", "MDM, per subject"):
+                "TS+LR, local", "TS+LR, centralised (re-centred per subject)"):
         assert f"& {row} &" in bn, row
+    assert "MDM" not in bn                       # in clients.csv only
     assert "\ncentralised & Shared head &" in bn and "multicolumn{6}{c}" in bn
     # The centralised runs of the batch-norm study (no BN; one BN for all: shared BN)
     # have no per-subject accuracies: their cells fall back to the pooled test trials,
@@ -180,14 +181,15 @@ def test_paper_baselines(tmp_path):
                    & (det.study == "bn")]) == 2 * 3 * 3
     tests = (out / "tab_bn_tests.tex").read_text()
     for arm in ("Centralised, head per subject, BN per subject", "FedRep, BN (FedBN)",
-                "TS+LR, per subject", "MDM, per subject", "Shared head + FT, BN (FedBN)"):
+                "TS+LR, local", "TS+LR, centralised", "Shared head + FT, BN (FedBN)"):
         assert arm in tests, arm
+    assert "MDM" not in tests
     # TS+LR: a block of the table at the N of the networks (no 3), grey on the figure.
     ds = (out / "tab_datasize.tex").read_text()
-    assert "\\emph{TS+LR}" in ds and "Pooled, re-centred & -- &" in ds
+    assert "\\emph{TS+LR}" in ds and "Centralised, re-centred per subject & -- &" in ds
     assert "& 3 &" not in ds
     fig = (out / "fig_datasize.tex").read_text()
-    assert fig.count("rflTSLR,") == 2 * 1 + 1 and "TS+LR, per subject" in fig
+    assert fig.count("rflTSLR,") == 2 * 1 + 1 and "TS+LR, local" in fig
     # The centralised arms of the data quantity, in the blocks of the subject clients.
     spd = ds.split("\\emph{SPDNet}")[1].split("\\midrule")[0]
     assert "Centralised, head per subject & BN per subject &" in spd
