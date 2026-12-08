@@ -31,7 +31,7 @@
 \clearpage
 \section{Data quantity}
 \begin{table}[htbp]\centering
-\caption{Data quantity (every subject has $N$ trials per class): client mean test accuracy (\%). IID clients hold the same trials, dealt at random. TS+LR: per subject, and pooled after re-centring each subject. Best mean of each column and block in bold.}
+\caption{Data quantity (every subject has $N$ trials per class): client mean test accuracy (\%). IID clients hold the same trials, dealt at random. Centralised: one model on the pooled trials, with a batch norm per subject and a head per subject (capacity of FedPer + FedBN) or a shared head (capacity of the shared head + FedBN). TS+LR: per subject, and pooled after re-centring each subject. Best mean of each column and block in bold.}
 \resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_datasize}}
 \end{table}
 \begin{figure}[htbp]\centering

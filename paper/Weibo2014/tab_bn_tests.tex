@@ -3,10 +3,12 @@
 Net. & Arm & vs & $\Delta$ (pp) & 95\,\% CI & win & $p_\mathrm{Holm}$ \\
 \midrule
 SPDNet & FedPer, BN (FedBN) & Local, BN (FedBN) & -2.1 & $\pm$1.7 & 0.20 & 0.074 \\
-SPDNet & Shared head, BN (FedBN) & Local, BN (FedBN) & -13.2 & $\pm$3.5 & 0.00 & \textbf{0.006} \\
+SPDNet & Shared head, BN (FedBN) & Local, BN (FedBN) & -13.2 & $\pm$3.5 & 0.00 & \textbf{0.008} \\
 SPDNet & FedPer, BN (FedBN) & Shared head + FT, BN (FedBN) & +0.9 & $\pm$2.0 & 0.60 & 0.432 \\
+SPDNet & FedPer, BN (FedBN) & TS+LR, per subject & -3.6 & $\pm$1.4 & 0.10 & \textbf{0.012} \\
 EEGNet & FedPer, BN (FedBN) & Local, BN (FedBN) & -4.9 & $\pm$3.7 & 0.10 & \textbf{0.039} \\
 EEGNet & Shared head, BN (FedBN) & Local, BN (FedBN) & -7.3 & $\pm$4.7 & 0.10 & \textbf{0.029} \\
 EEGNet & FedPer, BN (FedBN) & Shared head + FT, BN (FedBN) & +3.8 & $\pm$3.5 & 0.80 & 0.064 \\
+EEGNet & FedPer, BN (FedBN) & TS+LR, per subject & -11.7 & $\pm$4.3 & 0.00 & \textbf{0.008} \\
 \bottomrule
 \end{tabular}
