@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import traceback
 from typing import Any, Dict
 
 import torch
@@ -38,7 +39,8 @@ def write_diverged(save_dir: str, config: Any, result_file: str, error: BaseExce
     """Write the result file of a diverged run. Returns its path."""
     nan = float("nan")
     out: Dict[str, Any] = {"config": config.to_dict(), "diverged": True,
-                           "error": f"{type(error).__name__}: {str(error)[:300]}"}
+                           "error": f"{type(error).__name__}: {str(error)[:300]}",
+                           "traceback": "".join(traceback.format_exception(error))[-3000:]}
     if result_file == "fl_results.json":
         out.update(final_metrics={k: nan for k in (
             "global_val_acc", "global_val_f1", "global_val_loss", "global_test_acc",

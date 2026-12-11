@@ -201,3 +201,44 @@ def test_inverse_polar_retraction_for_a_wide_bimap():
     W = _rand_stiefel(64, 32, seed=14)
     Y = _near(W, 0.3, seed=15)
     assert torch.norm(retraction(W, inverse_polar_retraction(W, Y)) - Y) < 1e-9
+
+
+def test_svd_falls_back_on_gesvd_when_gesdd_fails(monkeypatch):
+    """A failed torch SVD (gesdd) is redone with gesvd; a successful one is unchanged.
+    The polar projection of an average of near-identical client weights (singular values
+    all close to 1) failed this way in float32 (PhysionetMI, mi_agg)."""
+    import rfl.geometry.stiefel as st
+    torch.manual_seed(0)
+    W = st.polar_projection(torch.randn(16, 4))
+    W_bar = torch.stack([W + 1e-4 * torch.randn(16, 4) for _ in range(5)]).mean(0)
+    ref = st.polar_projection(W_bar)
+    real = torch.linalg.svd
+
+    def failing(X, full_matrices=True):
+        raise torch.linalg.LinAlgError("linalg.svd: The algorithm failed to converge")
+
+    monkeypatch.setattr(torch.linalg, "svd", failing)
+    out = st.polar_projection(W_bar)
+    assert out.dtype == W_bar.dtype
+    assert torch.allclose(out, ref, atol=1e-5)
+    assert torch.allclose(out.T @ out, torch.eye(4), atol=1e-5)
+    V = st.pseudo_log(W, W_bar / W_bar.norm(dim=0))          # every SVD of pseudo_log
+    assert torch.isfinite(V).all()
+    x = torch.randn(5, 3, requires_grad=True)                 # autograd: no fallback
+    with pytest.raises(torch.linalg.LinAlgError):
+        st.svd(x)
+    monkeypatch.setattr(torch.linalg, "svd", real)
+
+
+def test_diverged_run_keeps_its_traceback(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    from rfl.training.divergence import write_diverged
+    cfg = SimpleNamespace(to_dict=lambda: {}, report_rule="selected")
+    try:
+        raise torch.linalg.LinAlgError("ill-conditioned")
+    except torch.linalg.LinAlgError as e:
+        path = write_diverged(str(tmp_path), cfg, "fl_results.json", e)
+    out = json.load(open(path))
+    assert out["diverged"] and "test_diverged_run_keeps_its_traceback" in out["traceback"]

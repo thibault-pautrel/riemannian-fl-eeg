@@ -363,7 +363,10 @@ class FLServer:
         for name in client_stiefel_matrices[0]:
             Ws = [m[name].detach().float() for m in client_stiefel_matrices]
             W_bar = torch.stack(Ws).mean(0)
-            defects.append(float(torch.linalg.norm(W_bar - polar_projection(W_bar))))
+            try:                         # a diagnostic never stops the run
+                defects.append(float(torch.linalg.norm(W_bar - polar_projection(W_bar))))
+            except torch.linalg.LinAlgError:
+                defects.append(float("nan"))
 
             if len(Ws) > 1:
                 projectors = [W @ W.T for W in Ws]

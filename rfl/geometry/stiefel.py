@@ -18,6 +18,11 @@ Where each function is used:
     pseudo_log, pseudo_exp    PseAvg (L.-F. Marignier), a geometry of St(n, p) close to
                               Gr(n, p) x O(p).
 
+Every SVD goes through `svd`, which falls back on LAPACK's gesvd when torch's (gesdd)
+fails to converge: an average of near-identical client weights has all its singular
+values close to 1, the case where gesdd can fail in float32. A successful call is
+unchanged.
+
 The lifting of RLAvg is a first-order approximation of the inverse retraction. Its
 error is O(eps^2) in the distance between the base point and the client point. The
 inverse polar retraction of RetAvg is exact wherever the polar retraction is
@@ -50,6 +55,23 @@ class RetractionNotInvertible(ValueError):
     the run is recorded as diverged (rfl/training/divergence.py).
     """
 
+def svd(X: torch.Tensor, full_matrices: bool = True):
+    """torch.linalg.svd, with LAPACK's gesvd (scipy, float64) when it fails to converge.
+
+    torch uses gesdd, which can fail on matrices with clustered singular values. gesvd
+    is slower and more robust. The fallback is outside autograd: an input that requires
+    a gradient raises as before.
+    """
+    try:
+        return torch.linalg.svd(X, full_matrices=full_matrices)
+    except torch.linalg.LinAlgError:
+        if X.requires_grad:
+            raise
+        out = scipy.linalg.svd(X.detach().cpu().double().numpy(),
+                               full_matrices=full_matrices, lapack_driver="gesvd")
+        return tuple(torch.from_numpy(a).to(device=X.device, dtype=X.dtype) for a in out)
+
+
 def polar_projection(X: torch.Tensor) -> torch.Tensor:
     """Orthogonal polar factor uf(X), the nearest column-orthonormal matrix to X.
 
@@ -69,7 +91,7 @@ def polar_projection(X: torch.Tensor) -> torch.Tensor:
         raise ValueError(
             f"polar_projection expects a tall (n >= p) matrix, got {tuple(X.shape)}. "
             "BiMap Stiefel weights are (n_in, n_out) with n_out <= n_in.")
-    U, _S, Vh = torch.linalg.svd(X.clone(), full_matrices=False)
+    U, _S, Vh = svd(X.clone(), full_matrices=False)
     return U @ Vh
 
 
@@ -251,7 +273,7 @@ def pseudo_exp(W: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
     """
     W64, V64 = W.detach().double(), V.detach().double()
     omega = _skew(W64.T @ V64)
-    U, sigma, Zt = torch.linalg.svd(V64 - W64 @ omega, full_matrices=False)
+    U, sigma, Zt = svd(V64 - W64 @ omega, full_matrices=False)
     grass = (W64 @ Zt.T) * torch.cos(sigma) @ Zt + (U * torch.sin(sigma)) @ Zt
     return (grass @ torch.linalg.matrix_exp(omega)).to(W.dtype)
 
@@ -284,7 +306,7 @@ def pseudo_log(W: torch.Tensor, Y: torch.Tensor, tol: float = 1e-6) -> torch.Ten
     if W.shape[0] < W.shape[1]:
         raise ValueError(f"pseudo_log expects tall (n >= p) matrices, got {tuple(W.shape)}.")
     W64, Y64 = W.detach().double(), Y.detach().double()
-    A, s, Bt = torch.linalg.svd(W64.T @ Y64)
+    A, s, Bt = svd(W64.T @ Y64)
     if s[-1] <= tol * s[0]:
         raise RetractionNotInvertible(
             f"pseudo_log: Grassmannian part undefined, cos(theta_max) = {s[-1] / s[0]:.2e}")
@@ -299,6 +321,6 @@ def pseudo_log(W: torch.Tensor, Y: torch.Tensor, tol: float = 1e-6) -> torch.Ten
             f"pseudo_log: rotation part undefined, rotation angle {angle:.4f} (pi)")
     omega = _skew(torch.from_numpy(np.real(scipy.linalg.logm(P_np))).to(P))
     G = Y64 @ ((Bt.T / s) @ A.T) - W64                 # Y (W^T Y)^{-1} - W
-    U, sigma, Zt = torch.linalg.svd(G, full_matrices=False)
+    U, sigma, Zt = svd(G, full_matrices=False)
     horizontal = (U * torch.arctan(sigma)) @ Zt
     return (horizontal + W64 @ omega).to(W.dtype)
