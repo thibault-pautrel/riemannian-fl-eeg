@@ -129,8 +129,9 @@ def test_spdnet_rounds_record_history(agg):
     h = server.round_history
     assert h["round"] == [1, 2]
     for key in ("global_test_acc", "global_val_loss", "agg_seconds", "proj_defect",
-                "client_disp", "head_norm"):
+                "client_disp", "client_grass", "client_rot", "head_norm"):
         assert len(h[key]) == 2, key
+    assert all(v > 0 and math.isfinite(v) for v in h["client_grass"] + h["client_rot"])
     assert len(h["per_client_test_acc"][0]) == 3
     W = server.global_state_dict["bimap.weight"]
     assert _ortho_err(W) < 1e-4                # the rules keep W on the manifold
@@ -406,3 +407,22 @@ def test_macro_f1_matches_sklearn():
         assert macro_f1(t.tolist(), p.tolist()) == f1_score(t, p, average="macro",
                                                             zero_division=0)
     assert macro_f1([], []) == 0.0
+
+
+def test_geometry_diagnostics_split_subspace_and_rotation():
+    """client_grass and client_rot: the two parts of each client's displacement from
+    W_t, as PseAvg splits them. A pure rotation of the basis moves only client_rot, a
+    tilt of the subspace only client_grass."""
+    W_t = torch.eye(4, 2, dtype=torch.float64)
+    phi, theta = 0.3, 0.2
+    R = torch.tensor([[math.cos(phi), -math.sin(phi)], [math.sin(phi), math.cos(phi)]],
+                     dtype=torch.float64)
+    tilt = torch.tensor([[math.cos(theta), 0], [0, 1], [math.sin(theta), 0], [0, 0]],
+                        dtype=torch.float64)
+    diag = FLServer._geometry_diagnostics([{"w": W_t @ R}], {"w": W_t})
+    assert diag["client_rot"] == pytest.approx(math.sqrt(2) * phi)
+    assert diag["client_grass"] == pytest.approx(0.0, abs=1e-6)
+    diag = FLServer._geometry_diagnostics([{"w": tilt}, {"w": W_t}], {"w": W_t})
+    assert diag["client_grass"] == pytest.approx(theta / 2)
+    assert diag["client_rot"] == pytest.approx(0.0, abs=1e-12)
+    assert "client_grass" not in FLServer._geometry_diagnostics([{"w": W_t}])

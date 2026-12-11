@@ -50,6 +50,7 @@ from rfl.federated.aggregation import (
     polar_projection,
 )
 from rfl.federated.client import DATASET_SAMPLING_RATES, FLClient
+from rfl.geometry.stiefel import svd
 from rfl.training.divergence import TrainingDiverged
 from rfl.utils.metrics import macro_f1
 from rfl.utils.schedules import compute_round_lr  # noqa: F401  (re-exported)
@@ -194,7 +195,8 @@ class FLServer:
             'n_active_clients': [], 'per_client_lr': [],
             # cost + geometry
             'agg_seconds': [],
-            'proj_defect': [], 'client_disp': [], 'head_norm': [],
+            'proj_defect': [], 'client_disp': [], 'client_grass': [], 'client_rot': [],
+            'head_norm': [],
             # client-level DP (raw logs, not private): share of clipped updates, median
             # update norm, share of clients whose update was undefined or whose
             # training failed (zero update)
@@ -343,7 +345,7 @@ class FLServer:
     #  Diagnostics
     # ------------------------------------------------------------------ #
     @staticmethod
-    def _geometry_diagnostics(client_stiefel_matrices) -> Dict[str, float]:
+    def _geometry_diagnostics(client_stiefel_matrices, global_stiefel=None) -> Dict[str, float]:
         """Per-round dispersion of the client BiMap weights, averaged over BiMap keys.
 
         proj_defect: ||mean_i W_i - uf(mean_i W_i)||_F, the distance of the uniform
@@ -351,6 +353,13 @@ class FLServer:
         client_disp: mean over pairs i < j of ||W_i W_i^T - W_j W_j^T||_F, the chordal
             distance between the spanned subspaces. Projectors are used because W and
             W Q (Q orthogonal) span the same subspace. Only with two or more clients.
+        client_grass, client_rot: mean over the clients of the two parts of their
+            displacement from the global weight W_t (`global_stiefel`), the parts that
+            PseAvg averages apart (rfl/geometry/stiefel.py:pseudo_log). With
+            W_t^T W_i = A diag(cos theta) B^T: client_grass = ||theta||, the Grassmann
+            distance between span(W_t) and span(W_i), and client_rot = ||log(A B^T)||_F,
+            the rotation of the basis once the subspaces are aligned (pi for an
+            eigenvalue -1 of A B^T). Without `global_stiefel`, left out.
 
         Returns:
             A dict with these keys, or an empty dict when there are no matrices.
@@ -377,6 +386,21 @@ class FLServer:
         diag['proj_defect'] = float(np.mean(defects))
         if disps:
             diag['client_disp'] = float(np.mean(disps))
+        if global_stiefel:
+            grass, rot = [], []
+            for name, W_t in global_stiefel.items():
+                W_t = W_t.detach().double()
+                for m in client_stiefel_matrices:
+                    try:                     # a diagnostic never stops the run
+                        A, s, Bt = svd(W_t.T @ m[name].detach().double())
+                        grass.append(float(torch.linalg.norm(torch.arccos(s.clamp(-1, 1)))))
+                        angles = np.angle(np.linalg.eigvals((A @ Bt).cpu().numpy()))
+                        rot.append(float(np.linalg.norm(angles)))
+                    except (torch.linalg.LinAlgError, np.linalg.LinAlgError):
+                        grass.append(float("nan"))
+                        rot.append(float("nan"))
+            diag['client_grass'] = float(np.mean(grass))
+            diag['client_rot'] = float(np.mean(rot))
         return diag
 
     def _head_norm(self) -> Optional[float]:
@@ -558,7 +582,10 @@ class FLServer:
             client_state_dicts, client_stiefel, weights)
         agg_seconds = time.perf_counter() - t0
 
-        diag = self._geometry_diagnostics(client_stiefel)
+        # W_t: the global model is updated after the diagnostics.
+        diag = self._geometry_diagnostics(
+            client_stiefel, extract_stiefel_matrices_from_model(self.global_model)
+            if client_stiefel else None)
         diag.update(self._dp_diag)
 
         del client_state_dicts, client_stiefel, client_sizes
