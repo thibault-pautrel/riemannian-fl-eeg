@@ -14,7 +14,7 @@
 \providecolor{rflCentral}{HTML}{B79FD0}
 \begin{tikzpicture}
 \begin{groupplot}[
-  group style={group size=2 by 1, horizontal sep=1.6cm, vertical sep=1.9cm},
+  group style={group size=2 by 2, horizontal sep=1.6cm, vertical sep=1.9cm},
   width=0.47\linewidth, height=4.4cm,
   tick label style={font=\scriptsize}, label style={font=\small},
   title style={font=\small},
@@ -122,6 +122,38 @@
   (10,37.91) += (0,0.953058) -= (0,0.953058)
   (20,39.5465) += (0,0.805934) -= (0,0.805934)
 };
+\nextgroupplot[title={SPDNet, IID clients}, xlabel={trials per class and subject}, ylabel={test accuracy (\%)}, ymin=20, ymax=45, xtick={3,5,10,20}, xticklabels={3,5,10,all}, minor xtick={}, xmode=log, ymode=linear, xmin=2.30769, xmax=26]
+\addplot+[rflFedper, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,25.6422) += (0,0.353432) -= (0,0.353432)
+  (5,24.9673) += (0,0.264231) -= (0,0.264231)
+  (10,26.5395) += (0,0.279078) -= (0,0.279078)
+  (20,28.164) += (0,0.324615) -= (0,0.324615)
+};
+\addplot+[rflFedper, thick, dashed, mark=square*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,26.2554) += (0,0.301147) -= (0,0.301147)
+  (5,26.2803) += (0,0.328385) -= (0,0.328385)
+  (10,26.724) += (0,0.392415) -= (0,0.392415)
+  (20,27.7327) += (0,0.364757) -= (0,0.364757)
+};
+\addplot+[rflLocal, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,25.2607) += (0,0.160072) -= (0,0.160072)
+  (5,25.1954) += (0,0.366659) -= (0,0.366659)
+  (10,25.3525) += (0,0.340176) -= (0,0.340176)
+  (20,26.5944) += (0,0.434806) -= (0,0.434806)
+};
+\addplot+[rflShared, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,36.6204) += (0,0.446307) -= (0,0.446307)
+  (5,39.2344) += (0,0.346041) -= (0,0.346041)
+  (10,41.6193) += (0,0.259981) -= (0,0.259981)
+  (20,41.554) += (0,0.42126) -= (0,0.42126)
+};
+\addplot+[rflShared, thick, dashed, mark=square*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (3,38.3003) += (0,0.322021) -= (0,0.322021)
+  (5,40.6521) += (0,0.439245) -= (0,0.439245)
+  (10,42.9266) += (0,0.329929) -= (0,0.329929)
+  (20,42.4279) += (0,0.35606) -= (0,0.35606)
+};
+\nextgroupplot[group/empty plot]
 \end{groupplot}
 \node[anchor=north, yshift=-3pt] at (current bounding box.south) {\pgfplotslegendfromname{datasizelegend}};
 \end{tikzpicture}

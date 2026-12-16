@@ -172,7 +172,42 @@
   (40,64.3606) += (0,0.411695) -= (0,0.411695)
   (80,65.5525) += (0,0.345034) -= (0,0.345034)
 };
-\nextgroupplot[group/empty plot]
+\nextgroupplot[title={EEGNet, IID clients}, xlabel={trials per class and subject}, ylabel={test accuracy (\%)}, ymin=45, ymax=70, xtick={5,10,20,40,80}, xticklabels={5,10,20,40,all}, minor xtick={}, xmode=log, ymode=linear, xmin=3.84615, xmax=104]
+\addplot+[rflFedper, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,50.0809) += (0,0.496796) -= (0,0.496796)
+  (10,49.884) += (0,0.291013) -= (0,0.291013)
+  (20,51.0246) += (0,0.326215) -= (0,0.326215)
+  (40,50.6884) += (0,0.63278) -= (0,0.63278)
+  (80,58.245) += (0,1.84112) -= (0,1.84112)
+};
+\addplot+[rflFedper, thick, dashed, mark=square*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,49.922) += (0,0.476256) -= (0,0.476256)
+  (10,50.1168) += (0,0.352216) -= (0,0.352216)
+  (20,50.4584) += (0,0.395486) -= (0,0.395486)
+  (40,51.2308) += (0,0.704754) -= (0,0.704754)
+  (80,56.4905) += (0,1.76431) -= (0,1.76431)
+};
+\addplot+[rflLocal, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,49.7221) += (0,0.24046) -= (0,0.24046)
+  (10,50.1925) += (0,0.465607) -= (0,0.465607)
+  (20,50.8687) += (0,0.267442) -= (0,0.267442)
+  (40,51.3104) += (0,0.201902) -= (0,0.201902)
+  (80,50.9853) += (0,0.420319) -= (0,0.420319)
+};
+\addplot+[rflShared, thick, solid, mark=*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,54.4179) += (0,0.866861) -= (0,0.866861)
+  (10,57.366) += (0,0.774105) -= (0,0.774105)
+  (20,60.1925) += (0,1.1644) -= (0,1.1644)
+  (40,61.1005) += (0,2.04031) -= (0,2.04031)
+  (80,65.5116) += (0,0.301043) -= (0,0.301043)
+};
+\addplot+[rflShared, thick, dashed, mark=square*, mark size=1.5pt, mark options={solid}, forget plot, error bars/.cd, y dir=both, y explicit] coordinates {
+  (5,55.2421) += (0,1.17391) -= (0,1.17391)
+  (10,59.3075) += (0,1.14942) -= (0,1.14942)
+  (20,63.1115) += (0,0.945597) -= (0,0.945597)
+  (40,65.4835) += (0,0.50869) -= (0,0.50869)
+  (80,67.1718) += (0,0.309206) -= (0,0.309206)
+};
 \end{groupplot}
 \node[anchor=north, yshift=-3pt] at (current bounding box.south) {\pgfplotslegendfromname{datasizelegend}};
 \end{tikzpicture}
