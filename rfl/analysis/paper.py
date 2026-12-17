@@ -16,6 +16,9 @@ runs:
                                (`bn_tests`)
     tab_bn_clients_<model>.tex batch norm: test accuracy of each subject
     fig_bn_rounds.tex          batch norm: client mean test accuracy against the round
+    tab_datasize_tests.tex, datasize_tests.csv
+                               data quantity: paired tests over the subjects, per N
+                               (`datasize_tests`)
     tab_datasize.tex           data quantity: accuracy against N (scenario U), subject
                                clients, then IID clients (the control), then TS+LR
     fig_datasize.tex           data quantity: the same as a figure, one panel per network
@@ -64,7 +67,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -300,6 +303,30 @@ def client_details(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _paired(diff: pd.Series) -> Dict[str, float]:
+    """A paired comparison over the subjects: mean difference, half-width of its Student
+    95 % interval, share of subjects improved, Wilcoxon signed-rank p-value (NaN below 6
+    subjects)."""
+    from scipy.stats import t as student, wilcoxon
+    se = diff.std(ddof=1) / math.sqrt(len(diff))
+    try:
+        p = float(wilcoxon(diff.to_numpy()).pvalue) if len(diff) >= 6 else math.nan
+    except ValueError:                # every difference is zero
+        p = 1.0
+    return {"n": len(diff), "diff": diff.mean(),
+            "ci95": float(student.ppf(0.975, len(diff) - 1)) * se,
+            "win": float((diff > 0).mean()), "p_value": p}
+
+
+def _holm(group: List[Dict]) -> List[Dict]:
+    """`group` with the Holm-adjusted p-value of its tests ('p_holm')."""
+    from rfl.analysis.stats import holm_bonferroni
+    ok = [r for r in group if np.isfinite(r["p_value"])]
+    for r, q in zip(ok, holm_bonferroni([r["p_value"] for r in ok])):
+        r["p_holm"] = q
+    return group
+
+
 def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
     """Paired tests of tab_bn over the subjects (subject clients). Batch-norm study:
     each federated head against the local models of the same normalisation, and each
@@ -309,9 +336,6 @@ def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
     and TS+LR local and centralised. A subject's accuracy is averaged over its seeds; Wilcoxon signed-rank
     over the subjects, Student 95 % interval of the mean difference, Holm within each
     network (the classical baselines are compared with each network)."""
-    from scipy.stats import t as student, wilcoxon
-
-    from rfl.analysis.stats import holm_bonferroni
     d = det[det.clients.isin(["subject", "pooled"])]
     if d.empty:
         return pd.DataFrame()
@@ -337,19 +361,9 @@ def bn_tests(det: pd.DataFrame) -> pd.DataFrame:
             diff = (acc.loc[(m, *a)] - acc.loc[(m, *b)]).dropna()
             if len(diff) < 2:
                 continue
-            se = diff.std(ddof=1) / math.sqrt(len(diff))
-            try:
-                p = float(wilcoxon(diff.to_numpy()).pvalue) if len(diff) >= 6 else math.nan
-            except ValueError:                # every difference is zero
-                p = 1.0
             group.append({"model": m, "arm": arm_label(*a), "vs": arm_label(*b),
-                          "n": len(diff), "diff": diff.mean(),
-                          "ci95": float(student.ppf(0.975, len(diff) - 1)) * se,
-                          "win": float((diff > 0).mean()), "p_value": p})
-        ok = [r for r in group if np.isfinite(r["p_value"])]
-        for r, q in zip(ok, holm_bonferroni([r["p_value"] for r in ok])):
-            r["p_holm"] = q
-        rows += group
+                          **_paired(diff)})
+        rows += _holm(group)
     return pd.DataFrame(rows)
 
 
@@ -490,6 +504,52 @@ def _datasize_rows(df: pd.DataFrame) -> pd.DataFrame:
     if nets.any():                              # TS+LR at the N of the networks only
         t = t[nets | t.N.isin(set(t.N[nets]))]
     return t
+
+
+DS_PAIRS = [(("fedper", "bn"), ("local", "bn")), (("shared", "bn"), ("local", "bn")),
+            (("shared", "bn"), ("fedper", "bn")),
+            (("fedper", "bn"), ("central_hsubject", "bn")),
+            (("shared", "bn"), ("central", "bn")),
+            (("tslr_pooled", "nobn"), ("tslr", "nobn"))]
+
+
+def datasize_tests(det: pd.DataFrame) -> pd.DataFrame:
+    """Paired tests of tab_datasize over the subjects (subject clients), for each
+    network and each N: the federated arms against the local models, against each other
+    and against the centralised arm of the same personal capacity, and TS+LR
+    centralised against local. Statistics as `bn_tests`, Holm within a network and N."""
+    d = det[det.clients.isin(["subject", "pooled"])]
+    if d.empty:
+        return pd.DataFrame()
+    d = d.assign(N=d.n_per_class.astype(float).fillna(math.inf))
+    acc = d.groupby(["model", "N", "head", "norm", "subjects"]).test_acc.mean()
+    rows = []
+    order = [*MODELS, "tslr"]
+    for m, n in sorted({k for k in zip(d.model, d.N) if k[0] in order},
+                       key=lambda k: (order.index(k[0]), k[1])):
+        group = []
+        for a, b in DS_PAIRS:
+            if (m, n, *a) not in acc.index or (m, n, *b) not in acc.index:
+                continue
+            diff = (acc.loc[(m, n, *a)] - acc.loc[(m, n, *b)]).dropna()
+            if len(diff) >= 2:
+                group.append({"model": m, "N": n, "arm": arm_label(*a),
+                              "vs": arm_label(*b), **_paired(diff)})
+        rows += _holm(group)
+    return pd.DataFrame(rows)
+
+
+def datasize_tests_table(t: pd.DataFrame) -> List[str]:
+    lines = ["\\begin{tabular}{llllrrrr}", "\\toprule",
+             "Net. & $N$ & Arm & vs & $\\Delta$ (pp) & 95\\,\\% CI & win & "
+             "$p_\\mathrm{Holm}$ \\\\", "\\midrule"]
+    for r in t.to_dict("records"):
+        q = r.get("p_holm", math.nan)
+        p = "--" if not np.isfinite(q) else (f"\\textbf{{{q:.3f}}}" if q < 0.05 else f"{q:.3f}")
+        n = "all" if not np.isfinite(r["N"]) else f"{r['N']:g}"
+        lines.append(f"{MODELS.get(r['model'], 'TS+LR')} & {n} & {r['arm']} & {r['vs']} & "
+                     f"{r['diff']:+.1f} & $\\pm${r['ci95']:.1f} & {r['win']:.2f} & {p} \\\\")
+    return lines + ["\\bottomrule", "\\end{tabular}"]
 
 
 DS_HEADS = {"local": "Local", "pooled": "Centralised, re-centred per subject",
@@ -641,6 +701,10 @@ CAPTIONS = {
                     "FedBN) or a shared head (capacity of the shared head + FedBN). "
                     "TS+LR: local, and centralised after re-centring each subject. "
                     "Best mean of each column and block in bold.",
+    "tab_datasize_tests": "Data quantity, subject clients: paired comparisons over the "
+                          "subjects for each $N$ (accuracy of a subject averaged over "
+                          "its seeds). Columns as the paired tests of the batch-norm "
+                          "study, Holm within each network and $N$.",
     "fig_datasize": "Data quantity: client mean test accuracy against $N$, mean and "
                     "standard error over the seeds. IID clients hold the same trials, "
                     "dealt at random. Grey: TS+LR, local and centralised after "
@@ -661,7 +725,8 @@ def document(out: Path, dataset: str) -> Path:
     captions = {**CAPTIONS, **XS.captions(out)}
     for title, names in (("Batch norm", ("tab_bn", "tab_bn_tests", "tab_bn_clients_spdnet",
                                          "tab_bn_clients_eegnet", "fig_bn_rounds")),
-                         ("Data quantity", ("tab_datasize", "fig_datasize")),
+                         ("Data quantity", ("tab_datasize", "fig_datasize",
+                                            "tab_datasize_tests")),
                          ("Cross-subject", XS.names(out))):
         names = [n for n in names if (out / f"{n}.tex").exists()]
         if not names:
@@ -736,7 +801,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         t = _datasize_rows(ds)
         _write(out / "tab_datasize.tex", datasize_table(t))
         datasize_figure(t, out / "fig_datasize.tex")
-        details.append(client_details(ds).assign(study="datasize"))
+        det = client_details(ds)
+        details.append(det.assign(study="datasize"))
+        tests = datasize_tests(det) if not det.empty else pd.DataFrame()
+        if not tests.empty:
+            tests.to_csv(out / "datasize_tests.csv", index=False)
+            _write(out / "tab_datasize_tests.tex", datasize_tests_table(tests))
 
     if a.xsubj:
         from rfl.analysis import xsubj as XS

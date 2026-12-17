@@ -92,6 +92,14 @@ def variants(norms: Dict[str, Tuple[Sequence[str], Optional[Sequence[str]]]],
     return out
 
 
+def nested_subjects(subjects: Sequence[int], seed: int, m: int) -> List[int]:
+    """The first m subjects of a permutation drawn with `seed`, sorted. For a given seed
+    the m subjects are among the 2m (plans/mi_tslr_theory.py)."""
+    import numpy as np
+    perm = np.random.default_rng([int(seed), 15485863]).permutation(list(subjects))
+    return sorted(int(s) for s in perm[:m])
+
+
 def tslr_jobs(data_args: Sequence[str], scens, seeds: Sequence[int],
               extra: Sequence[str] = ()) -> List[Job]:
     """Final runs of the TS+LR baseline, local and pooled, for every scenario."""

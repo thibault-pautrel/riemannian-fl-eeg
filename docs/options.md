@@ -118,6 +118,15 @@ one batch norm), so that the pairs share a group. Compare them with
   subject's mean, which re-centres it, then logistic regression) and
   `run_tslr --mode local --classifier mdm` (minimum distance to the Riemannian class
   means).
+- TS+LR variants (`mi_tslr_theory`): `run_tslr --centre train/all/global` sets the
+  reference point of a client's tangent space (the mean of its training trials, of
+  all its trials with labels unused, or one point for every client: no re-centring,
+  pooled mode), and `--align` (pooled mode) rotates each re-centred client towards a
+  common frame from its training class means. `--C-select loss` chooses C on the
+  validation cross-entropy instead of the accuracy. Every TS+LR run records the test
+  cross-entropy (`global_test_loss`, `per_client_test_loss`);
+  `python -m rfl.analysis.test_loss <final folders>` tabulates accuracy and loss per
+  arm, for the networks as well.
 
 The plans `mi_pers`, `mi_pers_eegnet` and `mi_pers_classical` run them all
 (`RFL_PERS_K` sets the clients' size).

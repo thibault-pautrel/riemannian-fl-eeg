@@ -29,3 +29,97 @@ def test_unresolved_eigenvalue_is_floored_and_features_are_finite():
              "test": (X[[3, 6, 7]], np.array([1, 0, 1]))}]   # the bad matrix in test
     feats = tangent_features(data)
     assert all(np.isfinite(f[s][0]).all() for f in feats for s in f)
+
+
+def _subjects(seed, n_sub=6, d=6, n_classes=3, n=18, rotation=0.6):
+    """Clients of the model X = C Z C^T, C = P O: log Z is a class pattern plus noise,
+    P is SPD and O a rotation, both drawn per client."""
+    from scipy.linalg import expm
+    rng = np.random.default_rng(seed)
+
+    def sym(scale):
+        A = scale * rng.standard_normal((d, d))
+        return (A + A.T) / 2
+
+    patterns = [sym(0.5) for _ in range(n_classes)]
+    out = []
+    for _ in range(n_sub):
+        S = rotation * rng.standard_normal((d, d))
+        C = expm(sym(0.6)) @ expm((S - S.T) / 2)
+        client = {}
+        for split, m in (("train", n), ("val", n_classes), ("test", 60)):
+            y = np.arange(m) % n_classes
+            Z = np.stack([expm(patterns[k] + sym(0.35)) for k in y])
+            client[split] = (C @ Z @ C.T, y)
+        out.append(client)
+    return out
+
+
+def _pooled_loss(feats):
+    from rfl.experiments.run_tslr import _metrics, fit_and_score
+    return _metrics(feats, fit_and_score(feats, "pooled", 1.0))["global_test_loss"]
+
+
+def test_centre_sets_the_reference_point():
+    data = _subjects(0)
+    train, every, shared = (tangent_features(data, c) for c in ("train", "all", "global"))
+    # At the mean of the matrices it was fitted on, the tangent vectors average to zero.
+    assert np.allclose(train[0]["train"][0].mean(axis=0), 0, atol=1e-6)
+    assert np.allclose(np.concatenate([X for X, _ in every[0].values()]).mean(axis=0), 0,
+                       atol=1e-6)
+    assert np.allclose(np.concatenate([f["train"][0] for f in shared]).mean(axis=0), 0,
+                       atol=1e-6)
+    assert not np.allclose(shared[0]["train"][0].mean(axis=0), 0, atol=1e-3)
+    assert _pooled_loss(train) < _pooled_loss(shared)       # re-centring helps
+
+
+def test_alignment_removes_the_rotations():
+    from rfl.experiments.run_tslr import align_rotations
+    rotated, plain = (tangent_features(_subjects(0, rotation=r)) for r in (0.6, 0.0))
+    aligned = align_rotations(rotated)
+    assert _pooled_loss(aligned) < 0.2 * _pooled_loss(rotated)
+    assert _pooled_loss(aligned) < 3 * _pooled_loss(plain)
+    # A rotation keeps the norm of every tangent vector.
+    assert np.allclose(np.linalg.norm(aligned[2]["test"][0], axis=1),
+                       np.linalg.norm(rotated[2]["test"][0], axis=1))
+
+
+def test_cross_entropy_is_the_log_loss():
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import log_loss
+
+    from rfl.experiments.run_tslr import _cross_entropy, _metrics, fit_and_score
+    feats = tangent_features(_subjects(1))
+    scores = fit_and_score(feats, "local", 1.0)
+    (X, y), (Xt, yt) = feats[0]["train"], feats[0]["test"]
+    clf = LogisticRegression(C=1.0, max_iter=5000).fit(X, y)
+    assert np.isclose(scores[0]["test_loss"], log_loss(yt, clf.predict_proba(Xt)))
+    m = _metrics(feats, scores)
+    assert np.isclose(m["global_test_loss"], np.mean(m["per_client_test_loss"]))
+    # A class the model never saw costs -log(floor); a constant model is certain.
+    two = LogisticRegression(max_iter=5000).fit(X[y < 2], y[y < 2])
+    assert _cross_entropy(two, Xt[yt == 2], yt[yt == 2]) > 20
+    assert _cross_entropy(("const", 1), Xt[yt == 1], yt[yt == 1]) == 0
+
+
+def test_test_loss_table_scores_nested_arms_on_the_smallest_subjects(tmp_path):
+    import json
+
+    from rfl.analysis.test_loss import read_runs, table
+    from rfl.experiments.datasize import nested_subjects
+    small = nested_subjects(range(1, 10), 101, 2)
+    large = nested_subjects(range(1, 10), 101, 4)
+    assert set(small) <= set(large)
+    for m, subjects in ((2, small), (4, large)):
+        run = tmp_path / f"tslr_pooled_U5_m{m}" / "default" / "seed101"
+        run.mkdir(parents=True)
+        (run / "fl_results.json").write_text(json.dumps({
+            "config": {"seed": 101, "dataset": "BNCI2014_001"},
+            "fl_info": {"client_subjects": [[s] for s in subjects]},
+            "final_metrics": {"per_client_test_acc": [0.5 if s in small else 0.0
+                                                      for s in subjects],
+                              "per_client_test_loss": [1.0 if s in small else 9.0
+                                                       for s in subjects]}}))
+    t = table(read_runs([str(tmp_path)]))
+    assert list(t.M) == [2, 4] and set(t.arm) == {"tslr_pooled_U5"}
+    assert np.allclose(t.acc, 50) and np.allclose(t.loss, 1.0)

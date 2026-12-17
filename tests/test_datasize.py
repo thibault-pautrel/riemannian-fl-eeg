@@ -298,6 +298,17 @@ def test_tslr_without_validation_fixes_c(synth, tmp_path):
     assert r["tslr"]["C"] == 1.0 and r["tslr"]["C_rule"].startswith("no validation")
 
 
+def test_tslr_variants_choose_c_on_the_validation_loss(synth, tmp_path):
+    from rfl.experiments.run_tslr import main
+    r = main(["--synthetic-clients", str(synth), "--mode", "pooled", "--centre", "all",
+              "--align", "--C-select", "loss", "--train-trials-per-class", "5",
+              "--seed", "1", "--save-dir", str(tmp_path / "t")])
+    t = r["tslr"]
+    assert t["C_rule"] == "best val loss" and (t["centre"], t["align"]) == ("all", True)
+    assert t["val_loss_by_C"][f"{t['C']:g}"] == min(t["val_loss_by_C"].values())
+    assert np.isfinite(r["final_metrics"]["global_test_loss"])
+
+
 def test_local_only_keeps_its_optimiser_state(synth, tmp_path):
     from rfl.federated.fl_config import FLConfig
     from rfl.federated.server import create_fl_clients_synthetic

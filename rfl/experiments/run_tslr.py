@@ -18,6 +18,21 @@ with every federated arm of the same seed. Two modes:
              pooled model refitted with its N trials, and a model of its N trials alone
              (target_metrics).
 
+Variants of the two modes, for the study of the reference point and of the rotations
+(rfl/experiments/plans/mi_tslr_theory.py):
+
+    --centre     the reference point of a client's tangent space: the mean of its
+                 training covariances ('train', the default), of all its covariances,
+                 test trials included, labels unused ('all'), or the mean of the
+                 training covariances of every client, the same point for all: no
+                 re-centring ('global', pooled mode)
+    --align      pooled mode: after re-centring, each client's tangent vectors are
+                 rotated towards a common frame, from its training class means
+                 (`align_rotations`)
+    --C-select   'loss' chooses C on the validation cross-entropy instead of the
+                 accuracy: the choice for a study of the test loss, which the most
+                 accurate C can leave far above that of a constant prediction
+
 With --classifier mdm, each client classifies by minimum distance to the Riemannian
 class means of its training covariances (MDM, Barachant et al., 2012; pyRiemann),
 instead of tangent space + logistic regression (local mode only, no hyperparameter;
@@ -27,7 +42,8 @@ The inverse regularisation C is chosen on the validation accuracy of the reduced
 (all clients without reduction), or of the validation subjects (--val-subjects, each
 re-centred on its own trials), from --C-grid, and reported in fl_results.json in the
 format of the federated runner (rfl/analysis/results.py reads it; model 'tslr', scope
-'local' or 'pooled').
+'local' or 'pooled'). The metrics hold the accuracy and the cross-entropy of the test
+trials (global_test_loss, per_client_test_loss).
 
     python -m rfl.experiments.run_tslr --dataset BNCI2014_001 --mode local \\
         --train-trials-per-class 10 --seed 1 --save-dir out/tslr
@@ -78,9 +94,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     g.add_argument("--classifier", default="lr", choices=["lr", "mdm"],
                    help="Tangent space + logistic regression, or minimum distance to "
                         "the Riemannian class means (MDM, local mode only).")
+    g.add_argument("--centre", default="train", choices=CENTRES,
+                   help="Reference point of a client's tangent space: the mean of its "
+                        "training covariances, of all its covariances (labels unused), "
+                        "or of the training covariances of every client (no "
+                        "re-centring, pooled mode).")
+    g.add_argument("--align", action="store_true",
+                   help="Pooled mode: rotate the re-centred tangent vectors of each "
+                        "client towards a common frame (training class means).")
     from rfl.experiments.cross_subject import C_GRID
     g.add_argument("--C-grid", default=",".join(f"{c:g}" for c in C_GRID),
                    help="Inverse regularisations tried; the best on validation is kept.")
+    g.add_argument("--C-select", default="acc", choices=["acc", "loss"],
+                   help="Validation criterion that chooses C: accuracy or cross-entropy.")
     g.add_argument("--seed", type=int, default=42,
                    help="Seed of the split and of the reduction (as the other runners).")
     g.add_argument("--save-dir", required=True)
@@ -120,19 +146,74 @@ def _trace_normalise(X: np.ndarray) -> np.ndarray:
     return X
 
 
-def tangent_features(clients_data: List[Dict[str, tuple]]) -> List[Dict[str, tuple]]:
-    """Per client: the vectors of each split at the mean of its training matrices."""
+CENTRES = ("train", "all", "global")
+
+
+def tangent_features(clients_data: List[Dict[str, tuple]],
+                     centre: str = "train") -> List[Dict[str, tuple]]:
+    """Per client: the vectors of each split in a tangent space, whose reference point
+    is the mean of the client's training matrices ('train'), of all its matrices
+    ('all'), or of the training matrices of every client ('global')."""
     from pyriemann.tangentspace import TangentSpace
+
+    def fit(X):
+        return TangentSpace(metric="riemann").fit(X)
+
+    data = [{s: (_trace_normalise(X) if len(X) else X, y) for s, (X, y) in d.items()}
+            for d in clients_data]
+    shared = (fit(np.concatenate([d["train"][0] for d in data]))
+              if centre == "global" else None)
     out = []
-    for d in clients_data:
-        ts = TangentSpace(metric="riemann").fit(_trace_normalise(d["train"][0]))
-        out.append({s: (ts.transform(_trace_normalise(X)) if len(X) else np.zeros((0, 1)), y)
+    for d in data:
+        ts = shared or fit(d["train"][0] if centre == "train" else
+                           np.concatenate([X for X, _ in d.values() if len(X)]))
+        out.append({s: (ts.transform(X) if len(X) else np.zeros((0, 1)), y)
                     for s, (X, y) in d.items()})
     return out
 
 
+def align_rotations(feats: List[Dict[str, tuple]], sweeps: int = 20,
+                    steps: int = 10) -> List[Dict[str, tuple]]:
+    """Rotate the tangent vectors of each client towards a common frame.
+
+    A tangent vector is a symmetric matrix L. With M_ik the mean training matrix of
+    class k on client i, the rotations Q_i in O(d) and the references R_k minimise
+
+        sum_i sum_k || Q_i^T M_ik Q_i - R_k ||^2
+
+    by alternating R_k = mean_i Q_i^T M_ik Q_i with, for each client, the steps
+    Q_i <- polar factor of sum_k (M_ik + a I) Q_i (R_k + b I). The shifts a, b make both
+    matrices positive semi-definite: the objective is then a convex function of Q_i to
+    maximise, and each step increases it. Every split of client i becomes
+    Q_i^T L Q_i. Only the training trials and their labels are used.
+    """
+    from pyriemann.geometry.tangentspace import unupper, upper
+    mats = [{s: (unupper(X) if len(y) else None) for s, (X, y) in f.items()}
+            for f in feats]
+    classes = np.unique(np.concatenate([f["train"][1] for f in feats]))
+
+    def psd(S):
+        return S - min(0.0, float(np.linalg.eigvalsh(S)[0])) * np.eye(len(S))
+
+    means = [{k: psd(m["train"][f["train"][1] == k].mean(axis=0))
+              for k in classes if (f["train"][1] == k).any()}
+             for m, f in zip(mats, feats)]
+    d = next(iter(means[0].values())).shape[0]
+    Q = [np.eye(d) for _ in feats]
+    for _ in range(sweeps):
+        R = {k: psd(np.mean([q.T @ m[k] @ q for q, m in zip(Q, means) if k in m], axis=0))
+             for k in classes}
+        for i, m in enumerate(means):
+            for _ in range(steps):
+                U, _, Vt = np.linalg.svd(sum(M @ Q[i] @ R[k] for k, M in m.items()))
+                Q[i] = U @ Vt
+    return [{s: ((upper(q.T @ m[s] @ q) if m[s] is not None else X), y)
+             for s, (X, y) in f.items()} for f, m, q in zip(feats, mats, Q)]
+
+
 def fit_and_score(feats: List[Dict[str, tuple]], mode: str, C: float) -> List[Dict[str, float]]:
-    """Per client: {'val': accuracy, 'test': accuracy, 'val_pred', 'test_pred'}."""
+    """Per client: {'val': accuracy, 'test': accuracy, 'val_pred', 'test_pred',
+    'val_loss': mean cross-entropy, 'test_loss'}."""
     from sklearn.linear_model import LogisticRegression
 
     def model():
@@ -157,11 +238,26 @@ def fit_and_score(feats: List[Dict[str, tuple]], mode: str, C: float) -> List[Di
             X, y = f[s]
             if not len(y):
                 row[s], row[f"{s}_pred"] = float("nan"), np.zeros(0, dtype=int)
+                row[f"{s}_loss"] = float("nan")
                 continue
             pred = (np.full(len(y), clf[1]) if isinstance(clf, tuple) else clf.predict(X))
             row[s], row[f"{s}_pred"] = float((pred == y).mean()), pred
+            row[f"{s}_loss"] = _cross_entropy(clf, X, y)
         out.append(row)
     return out
+
+
+PROB_FLOOR = 1e-12      # a class the model never saw has probability 0: floored
+
+
+def _cross_entropy(clf, X: np.ndarray, y: np.ndarray) -> float:
+    """Mean cross-entropy (natural logarithm) of a fitted model on (X, y)."""
+    known = np.array([clf[1]]) if isinstance(clf, tuple) else clf.classes_
+    proba = np.ones((len(y), 1)) if isinstance(clf, tuple) else clf.predict_proba(X)
+    col = {int(c): j for j, c in enumerate(known)}
+    p = np.array([proba[i, col[int(c)]] if int(c) in col else 0.0
+                  for i, c in enumerate(y)])
+    return float(-np.log(np.maximum(p, PROB_FLOOR)).mean())
 
 
 def mdm_scores(clients_data: List[Dict[str, tuple]]) -> List[Dict[str, Any]]:
@@ -199,6 +295,12 @@ def _metrics(feats, scores) -> Dict[str, Any]:
         out[f"avg_{s}_acc"] = float(np.nanmean(accs))
         out[f"std_{s}_acc"] = float(np.nanstd(accs))
         out[f"per_client_{s}_acc"] = [float(a) for a in accs]
+        if all(f"{s}_loss" in r for r in scores):          # TS+LR (MDM has no loss)
+            loss = np.array([r[f"{s}_loss"] for r in scores])
+            n = np.array([len(f[s][1]) for f in feats])
+            out[f"global_{s}_loss"] = (float(np.nansum(loss * n) / n.sum())
+                                       if n.sum() else float("nan"))
+            out[f"per_client_{s}_loss"] = [float(v) for v in loss]
     return out
 
 
@@ -233,6 +335,20 @@ def _parse(argv=None):
         p.error("--mode xsubj needs a real dataset (--dataset)")
     if args.classifier == "mdm" and args.mode != "local":
         p.error("--classifier mdm is a local baseline: use --mode local")
+    plain = args.mode != "pooled" or args.classifier == "mdm"
+    if args.align and (plain or args.centre == "global"):
+        p.error("--align rotates re-centred clients before a pooled model: use --mode "
+                "pooled with --centre train or all")
+    if args.centre == "global" and plain:
+        p.error("--centre global gives every client the same tangent space: use --mode "
+                "pooled")
+    if args.centre != "train" and (args.mode == "xsubj" or args.classifier == "mdm"):
+        p.error("--centre has no effect with --mode xsubj or --classifier mdm")
+    if args.C_select == "loss" and (args.mode == "xsubj" or args.val_subjects
+                                    or args.classifier == "mdm"):
+        p.error("--C-select loss needs the validation trials of the clients and a "
+                "logistic regression: not with --mode xsubj, --val-subjects or "
+                "--classifier mdm")
     if args.classifier == "mdm" and "C_grid" in explicit_dests(p, argv):
         p.error("--C-grid has no effect with --classifier mdm")
     return p, args, C_grid
@@ -281,7 +397,9 @@ def main(argv=None) -> Dict[str, Any]:
         return _mdm_main(args, config, clients, data)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        feats = tangent_features(data)
+        feats = tangent_features(data, args.centre)
+        if args.align:
+            feats = align_rotations(feats)
         reduced = [c.client_id for c in clients if c.reduced] or list(range(len(clients)))
         tried = {}
         fit_mode = "pooled" if args.mode == "xsubj" else args.mode
@@ -294,9 +412,14 @@ def main(argv=None) -> Dict[str, Any]:
                 tried[C] = (tslr_validation(X_src, y_src, C, held, config), scores)
             else:
                 tried[C] = (float(np.nanmean([scores[i]["val"] for i in reduced])), scores)
-    scored = [c for c in C_grid if np.isfinite(tried[c][0])]
+    val_loss = {c: float(np.nanmean([tried[c][1][i]["val_loss"] for i in reduced]))
+                for c in C_grid}
+    crit = ({c: -v for c, v in val_loss.items()} if args.C_select == "loss"
+            else {c: tried[c][0] for c in C_grid})
+    scored = [c for c in C_grid if np.isfinite(crit[c])]
     if scored:
-        best, rule = max(scored, key=lambda c: (tried[c][0], -C_grid.index(c))), "best val"
+        best = max(scored, key=lambda c: (crit[c], -C_grid.index(c)))
+        rule = "best val" + (" loss" if args.C_select == "loss" else "")
     else:
         # No validation trial on the reduced clients (N = 1): C cannot be chosen.
         best = 1.0 if 1.0 in C_grid else C_grid[len(C_grid) // 2]
@@ -332,14 +455,17 @@ def main(argv=None) -> Dict[str, Any]:
         "personalized_metrics": None,
         "round_history": {},
         "target_metrics": target_metrics,
-        "tslr": {"mode": args.mode, "C": best, "C_rule": rule,
-                 "val_acc_by_C": {f"{c:g}": tried[c][0] for c in C_grid}},
+        "tslr": {"mode": args.mode, "centre": args.centre, "align": args.align,
+                 "C": best, "C_rule": rule,
+                 "val_acc_by_C": {f"{c:g}": tried[c][0] for c in C_grid},
+                 "val_loss_by_C": {f"{c:g}": val_loss[c] for c in C_grid}},
     }
     with open(os.path.join(args.save_dir, "fl_results.json"), "w") as f:
         json.dump(results, f, indent=2)
     print(f"[tslr] {args.mode}: C={best:g}  val (reduced clients) {tried[best][0]:.4f}  "
           f"test {final['global_test_acc']:.4f} (pooled), "
-          f"{final['avg_test_acc']:.4f} (client mean)")
+          f"{final['avg_test_acc']:.4f} (client mean), "
+          f"loss {final['global_test_loss']:.4f}")
     return results
 
 
