@@ -20,8 +20,10 @@ variants local, pooled and pooled_align on M subjects, nested for a given seed
 subjects of the smallest M.
 
 Every arm chooses C on the validation cross-entropy (--C-select loss), since the test
-cross-entropy is read next to the accuracy. The arms of mi_datasize_tslr choose it on
-the validation accuracy: their accuracies can differ from those of local and pooled here.
+cross-entropy is read next to the accuracy, from a grid that reaches lower than the
+default one: with 64 channels and few trials the best C is below 0.01. The arms of
+mi_datasize_tslr choose C on the validation accuracy, from the default grid: their
+accuracies can differ from those of local and pooled here.
 
     export RFL_DATASET=Cho2017
     bash condor/submit_dag.sh mi_tslr_theory --memory 12GB
@@ -48,11 +50,13 @@ SUBJECTS = get_subjects(DATASET)
 SIZES = [m for m in (5, 10, 20, 40, 80) if m < len(SUBJECTS)] + [len(SUBJECTS)]
 SIZE_VARIANTS = ("local", "pooled", "pooled_align")
 SIZE_SCENARIOS = SCENARIOS[:2]                  # the two smallest N
+C_GRID = "0.0001,0.001,0.01,0.1,1,10,100"
 
 
 def _job(arm: str, seed: int, args) -> Job:
     return Job(arm=arm, entry="tslr", seed=seed, hp={},
-               args=["--dataset", DATASET, "--C-select", "loss", *args])
+               args=["--dataset", DATASET, "--C-select", "loss", "--C-grid", C_GRID,
+                     *args])
 
 
 def jobs() -> list:
