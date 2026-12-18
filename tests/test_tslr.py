@@ -123,3 +123,27 @@ def test_test_loss_table_scores_nested_arms_on_the_smallest_subjects(tmp_path):
     t = table(read_runs([str(tmp_path)]))
     assert list(t.M) == [2, 4] and set(t.arm) == {"tslr_pooled_U5"}
     assert np.allclose(t.acc, 50) and np.allclose(t.loss, 1.0)
+
+
+def test_tslr_theory_tables(tmp_path):
+    import json
+
+    from rfl.analysis import tslr_theory as TT
+    rng = np.random.default_rng(0)
+    for variant, gain in (("local", 0.0), ("pooled", 0.1), ("pooled_cglobal", 0.0)):
+        for seed in (101, 102):
+            run = tmp_path / f"mi_X_tslr_theory/final/tslr_{variant}_U5/default/seed{seed}"
+            run.mkdir(parents=True)
+            (run / "fl_results.json").write_text(json.dumps({
+                "config": {"seed": seed, "dataset": "X"},
+                "fl_info": {"client_subjects": [[s] for s in range(1, 8)]},
+                "final_metrics": {
+                    "per_client_test_acc": list(0.5 + gain + 0.01 * rng.random(7)),
+                    "per_client_test_loss": list(1.0 - gain + 0.01 * rng.random(7))}}))
+    rec = TT.records(tmp_path, "X")
+    assert len(rec) == 3 * 2 * 7 and rec.M.isna().all()
+    assert "Shared & 6" in "\n".join(TT.table(rec))        # 60 %: the gain of 10 points
+    t = TT.tests(rec).set_index(["arm", "vs"])
+    assert abs(t.loc[("pooled", "pooled_cglobal"), "diff"] - 10) < 1
+    assert t.loc[("pooled", "pooled_cglobal"), "diff_loss"] < -0.09
+    assert TT.subjects_table(rec, "X") is None

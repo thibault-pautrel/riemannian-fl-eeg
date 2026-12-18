@@ -19,6 +19,8 @@ runs:
     tab_datasize_tests.tex, datasize_tests.csv
                                data quantity: paired tests over the subjects, per N
                                (`datasize_tests`)
+    tab_tslr*.tex              TS+LR, reference point, rotations and number of subjects
+                               (plan _tslr_theory, rfl/analysis/tslr_theory.py)
     tab_datasize.tex           data quantity: accuracy against N (scenario U), subject
                                clients, then IID clients (the control), then TS+LR
     fig_datasize.tex           data quantity: the same as a figure, one panel per network
@@ -721,12 +723,13 @@ def document(out: Path, dataset: str) -> Path:
              "\\usepgfplotslibrary{groupplots}", "\\pgfplotsset{compat=1.16}",
              f"\\title{{Results on {name}}}", "\\date{\\today}",
              "\\begin{document}", "\\maketitle"]
-    from rfl.analysis import xsubj as XS
-    captions = {**CAPTIONS, **XS.captions(out)}
+    from rfl.analysis import tslr_theory as TT, xsubj as XS
+    captions = {**CAPTIONS, **TT.CAPTIONS, **XS.captions(out)}
     for title, names in (("Batch norm", ("tab_bn", "tab_bn_tests", "tab_bn_clients_spdnet",
                                          "tab_bn_clients_eegnet", "fig_bn_rounds")),
                          ("Data quantity", ("tab_datasize", "fig_datasize",
                                             "tab_datasize_tests")),
+                         ("TS+LR: reference point and rotations", TT.NAMES),
                          ("Cross-subject", XS.names(out))):
         names = [n for n in names if (out / f"{n}.tex").exists()]
         if not names:
@@ -807,6 +810,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         if not tests.empty:
             tests.to_csv(out / "datasize_tests.csv", index=False)
             _write(out / "tab_datasize_tests.tex", datasize_tests_table(tests))
+
+    from rfl.analysis import tslr_theory as TT
+    TT.write_all(root, a.dataset, out)
 
     if a.xsubj:
         from rfl.analysis import xsubj as XS

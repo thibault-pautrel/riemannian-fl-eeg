@@ -38,5 +38,23 @@
 \input{fig_datasize}
 \caption{Data quantity: client mean test accuracy against $N$, mean and standard error over the seeds. IID clients hold the same trials, dealt at random. Grey: TS+LR, local and centralised after re-centring each subject.}
 \end{figure}
+\begin{table}[htbp]\centering
+\caption{Data quantity, subject clients: paired comparisons over the subjects for each $N$ (accuracy of a subject averaged over its seeds). Columns as the paired tests of the batch-norm study, Holm within each network and $N$.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_datasize_tests}}
+\end{table}
+\clearpage
+\section{TS+LR: reference point and rotations}
+\begin{table}[htbp]\centering
+\caption{TS+LR, reference point and rotations: test accuracy (\%) averaged over the subjects and, in brackets, test cross-entropy, means over the seeds, against the trials per class $N$. Local: a logistic regression per subject. Shared: one for all the subjects. The tangent space of a subject is taken at the mean covariance of its training trials, of all its trials with the labels unused ($\ast$), or at one point for all the subjects (common reference). Aligned: the tangent vectors of each subject are rotated towards a common frame.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_tslr}}
+\end{table}
+\begin{table}[htbp]\centering
+\caption{TS+LR, paired comparisons over the subjects for each $N$ (a subject averaged over its seeds): difference of accuracy with its Student 95\,\% interval, share of subjects improved, Wilcoxon $p$-value (Holm within $N$) and difference of cross-entropy.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_tslr_tests}}
+\end{table}
+\begin{table}[htbp]\centering
+\caption{TS+LR against the number of subjects $M$ of the study, at the smallest $N$: accuracy (\%) and cross-entropy on the subjects of the smallest $M$, the same for every $M$ of a seed.}
+\resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_tslr_subjects}}
+\end{table}
 \clearpage
 \end{document}
