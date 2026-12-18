@@ -309,6 +309,17 @@ def test_tslr_variants_choose_c_on_the_validation_loss(synth, tmp_path):
     assert np.isfinite(r["final_metrics"]["global_test_loss"])
 
 
+def test_tslr_fed_mode_records_its_distance_to_the_pooled_model(synth, tmp_path):
+    from rfl.experiments.run_tslr import main
+    r = main(["--synthetic-clients", str(synth), "--mode", "fed", "--C-select", "loss",
+              "--train-trials-per-class", "5", "--seed", "1",
+              "--save-dir", str(tmp_path / "t")])
+    fed = r["tslr"]["fed"]
+    assert fed["converged"] and fed["local_steps"] == 1
+    assert fed["same_test_predictions"] > 0.99
+    assert abs(r["final_metrics"]["global_test_loss"] - fed["pooled_test_loss"]) < 1e-2
+
+
 def test_local_only_keeps_its_optimiser_state(synth, tmp_path):
     from rfl.federated.fl_config import FLConfig
     from rfl.federated.server import create_fl_clients_synthetic

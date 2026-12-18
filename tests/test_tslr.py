@@ -147,3 +147,19 @@ def test_tslr_theory_tables(tmp_path):
     assert abs(t.loc[("pooled", "pooled_cglobal"), "diff"] - 10) < 1
     assert t.loc[("pooled", "pooled_cglobal"), "diff_loss"] < -0.09
     assert TT.subjects_table(rec, "X") is None
+
+
+def test_federated_averaging_reaches_the_pooled_model():
+    from rfl.experiments.run_tslr import _metrics, fedavg_logreg, fit_and_score, score
+    for n_classes in (3, 2):        # two classes: the binary model of LogisticRegression
+        feats = tangent_features(_subjects(0, n_sub=5, n_classes=n_classes))
+        pooled = fit_and_score(feats, "pooled", 1.0)
+        model = fedavg_logreg(feats, 1.0)
+        fed = score(feats, [model] * len(feats))
+        assert model.converged and model.gradient <= 1e-4
+        assert all((a["test_pred"] == b["test_pred"]).all() for a, b in zip(fed, pooled))
+        assert abs(_metrics(feats, fed)["global_test_loss"]
+                   - _metrics(feats, pooled)["global_test_loss"]) < 1e-3
+    # Several local steps: the clients drift, the common gradient stays above the tolerance.
+    drift = fedavg_logreg(feats, 1.0, steps=20, max_rounds=2000)
+    assert not drift.converged and drift.rounds == 2000

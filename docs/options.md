@@ -122,7 +122,11 @@ one batch norm), so that the pairs share a group. Compare them with
   reference point of a client's tangent space (the mean of its training trials, of
   all its trials with labels unused, or one point for every client: no re-centring,
   pooled mode), and `--align` (pooled mode) rotates each re-centred client towards a
-  common frame from its training class means. `--C-select loss` chooses C on the
+  common frame from its training class means. `run_tslr --mode fed` trains the pooled model by federated averaging
+  (one local epoch per round by default, `--fed-local-steps`, until the gradient meets
+  the tolerance of the pooled solver or `--fed-max-rounds`) and records whether it
+  converged and its distance to the pooled model.
+  `--C-select loss` chooses C on the
   validation cross-entropy instead of the accuracy. Every TS+LR run records the test
   cross-entropy (`global_test_loss`, `per_client_test_loss`);
   `python -m rfl.analysis.test_loss <final folders>` tabulates accuracy and loss per

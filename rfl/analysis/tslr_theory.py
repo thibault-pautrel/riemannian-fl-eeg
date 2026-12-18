@@ -25,17 +25,20 @@ import pandas as pd
 
 VARIANTS = {"local": "Local", "local_call": "Local$^\\ast$",
             "pooled_cglobal": "Shared, common reference", "pooled": "Shared",
+            "fed": "Shared, federated",
             "pooled_call": "Shared$^\\ast$", "pooled_align": "Shared, aligned",
             "pooled_call_align": "Shared$^\\ast$, aligned"}
 # (arm, reference arm): the effect of the first against the second
-CONTRASTS = [("pooled", "pooled_cglobal"), ("pooled_align", "pooled"),
+CONTRASTS = [("pooled", "pooled_cglobal"), ("fed", "pooled"), ("pooled_align", "pooled"),
              ("pooled_call", "pooled"), ("local_call", "local"), ("local", "pooled"),
              ("local", "pooled_align")]
 NAMES = ("tab_tslr", "tab_tslr_tests", "tab_tslr_subjects")
 _NOTE = ("Local: a logistic regression per subject. Shared: one for all the subjects. "
          "The tangent space of a subject is taken at the mean covariance of its "
          "training trials, of all its trials with the labels unused ($\\ast$), or at "
-         "one point for all the subjects (common reference). Aligned: the tangent "
+         "one point for all the subjects (common reference). Federated: the shared "
+         "regression is trained by federated averaging, no trial leaving its subject. "
+         "Aligned: the tangent "
          "vectors of each subject are rotated towards a common frame.")
 CAPTIONS = {
     "tab_tslr": "TS+LR, reference point and rotations: test accuracy (\\%) averaged over "
@@ -57,6 +60,10 @@ def records(root: Path, dataset: str) -> Optional[pd.DataFrame]:
     from rfl.analysis.test_loss import read_runs
     final = root / f"mi_{dataset}_tslr_theory" / "final"
     runs = read_runs([str(final)]) if final.is_dir() else pd.DataFrame()
+    late = sorted(set(runs.arm[runs.converged.eq(False)])) if len(runs) else []
+    if late:
+        print("warning: federated runs stopped at the round limit, before the "
+              "tolerance: " + ", ".join(late))
     rows = []
     for r in runs.itertuples():
         m = re.fullmatch(r"tslr_(.+)_(U(\d+)|full)", r.arm)

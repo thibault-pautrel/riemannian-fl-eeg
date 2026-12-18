@@ -9,6 +9,8 @@ tslr_<variant>_<scenario>, for every scenario of mi_datasize, on the final seeds
                         trials
     local_call          the same, at the mean of all its trials (labels unused)
     pooled              one model, each subject re-centred on its training mean
+    fed                 the pooled model trained by federated averaging: no trial leaves
+                        its subject, and the re-centring is local
     pooled_call         one model, each subject re-centred on the mean of all its trials
     pooled_cglobal      one model, one tangent space for all the subjects: no re-centring
     pooled_align        pooled, then the rotations of the subjects aligned
@@ -41,6 +43,7 @@ VARIANTS = {
     "local": ("--mode", "local"),
     "local_call": ("--mode", "local", "--centre", "all"),
     "pooled": ("--mode", "pooled"),
+    "fed": ("--mode", "fed"),
     "pooled_call": ("--mode", "pooled", "--centre", "all"),
     "pooled_cglobal": ("--mode", "pooled", "--centre", "global"),
     "pooled_align": ("--mode", "pooled", "--align"),

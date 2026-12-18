@@ -21,6 +21,13 @@ with every federated arm of the same seed. Two modes:
 Variants of the two modes, for the study of the reference point and of the rotations
 (rfl/experiments/plans/mi_tslr_theory.py):
 
+    --mode fed   the pooled model trained by federated averaging: each client is
+                 re-centred on its own mean, takes --fed-local-steps gradient steps on
+                 all its trials (1 by default: one local epoch), and the server averages
+                 the regressions, until the gradient meets the tolerance of the pooled
+                 solver or --fed-max-rounds (`fedavg_logreg`). C is the one the pooled
+                 model chooses. The result records whether the rounds converged and how
+                 far the federated model ends from the pooled one (tslr.fed)
     --centre     the reference point of a client's tangent space: the mean of its
                  training covariances ('train', the default), of all its covariances,
                  test trials included, labels unused ('all'), or the mean of the
@@ -89,7 +96,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     add_reduction_args(p)
     add_target_args(p, roles=False)
     g = p.add_argument_group("baseline")
-    g.add_argument("--mode", default="local", choices=["local", "pooled", "xsubj"],
+    g.add_argument("--mode", default="local", choices=["local", "pooled", "fed", "xsubj"],
                    help="'xsubj' needs --target-subjects and --target-ns.")
     g.add_argument("--classifier", default="lr", choices=["lr", "mdm"],
                    help="Tangent space + logistic regression, or minimum distance to "
@@ -105,6 +112,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     from rfl.experiments.cross_subject import C_GRID
     g.add_argument("--C-grid", default=",".join(f"{c:g}" for c in C_GRID),
                    help="Inverse regularisations tried; the best on validation is kept.")
+    g.add_argument("--fed-local-steps", type=int, default=1,
+                   help="--mode fed: gradient steps of a client per round, on all its "
+                        "trials (1: one local epoch).")
+    g.add_argument("--fed-max-rounds", type=int, default=50000,
+                   help="--mode fed: rounds at most (they stop at the tolerance).")
     g.add_argument("--C-select", default="acc", choices=["acc", "loss"],
                    help="Validation criterion that chooses C: accuracy or cross-entropy.")
     g.add_argument("--seed", type=int, default=42,
@@ -211,9 +223,84 @@ def align_rotations(feats: List[Dict[str, tuple]], sweeps: int = 20,
              for s, (X, y) in f.items()} for f, m, q in zip(feats, mats, Q)]
 
 
+class LinearSoftmax:
+    """A multinomial logistic regression given by its weights (features and intercept
+    in rows, classes in columns), with the two methods the scoring uses."""
+
+    def __init__(self, weights: np.ndarray, classes: np.ndarray):
+        self.weights, self.classes_ = weights, classes
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        z = X @ self.weights[:-1] + self.weights[-1]
+        z = np.exp(z - z.max(axis=1, keepdims=True))
+        return z / z.sum(axis=1, keepdims=True)
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        return self.classes_[self.predict_proba(X).argmax(axis=1)]
+
+
+def fedavg_logreg(feats: List[Dict[str, tuple]], C: float, steps: int = 1,
+                  max_rounds: int = 50000, tol: float = 1e-4) -> LinearSoftmax:
+    """Federated averaging of a multinomial logistic regression over the clients.
+
+    With n trials in all and n_i on client i, the clients minimise together
+
+        F(W) = sum_i (n_i / n) F_i(W),   F_i(W) = mean loss of client i + ||W||^2 / (2 C n),
+
+    the objective of LogisticRegression(C) on the pooled trials (the intercept is not
+    penalised, and see `ridge` below for two classes). Each round, every client starts from the server model and takes `steps`
+    gradient steps on F_i with all its trials (one step: one local epoch), and the
+    server averages the client models with the weights n_i / n. The step is 1 / L, L the
+    largest smoothness constant of the F_i. The rounds stop when no entry of the
+    gradient of F exceeds `tol`, the default tolerance of LogisticRegression: the model
+    is then as converged as the pooled one.
+
+    With one step per round this is gradient descent on F, and it reaches the pooled
+    minimiser. With more steps the clients drift towards their own minimisers and the
+    averaged model settles elsewhere: the tolerance may never be met.
+
+    The model carries `rounds`, `converged` and `gradient` (largest entry at the end).
+    """
+    classes = np.unique(np.concatenate([f["train"][1] for f in feats]))
+    data = []
+    for f in feats:
+        X, y = f["train"]
+        data.append((np.hstack([X, np.ones((len(X), 1))]),
+                     (y[:, None] == classes[None, :]).astype(float)))
+    n = sum(len(X) for X, _ in data)
+    # With two classes LogisticRegression has one weight vector w, and the two columns
+    # here end at -w/2 and w/2: twice the penalty gives them the penalty of w.
+    ridge = (2.0 if len(classes) == 2 else 1.0) / (C * n)
+    lr = 1 / (max(0.5 * np.linalg.eigvalsh(X.T @ X / len(X))[-1] for X, _ in data) + ridge)
+
+    def gradient(X, Y, W):              # of F_i
+        z = X @ W
+        P = np.exp(z - z.max(axis=1, keepdims=True))
+        g = X.T @ (P / P.sum(axis=1, keepdims=True) - Y) / len(X)
+        g[:-1] += ridge * W[:-1]
+        return g
+
+    W = np.zeros((data[0][0].shape[1], len(classes)))
+    for rounds in range(max_rounds + 1):
+        first = [gradient(X, Y, W) for X, Y in data]            # at the server model
+        size = float(np.abs(sum(len(X) / n * g for (X, _), g in zip(data, first))).max())
+        if size <= tol or rounds == max_rounds:
+            break
+        new = np.zeros_like(W)
+        for (X, Y), g in zip(data, first):
+            Wi = W - lr * g
+            for _ in range(steps - 1):
+                Wi -= lr * gradient(X, Y, Wi)
+            new += len(X) / n * Wi
+        W = new
+    model = LinearSoftmax(W, classes)
+    model.rounds, model.converged, model.gradient = rounds, size <= tol, size
+    return model
+
+
 def fit_and_score(feats: List[Dict[str, tuple]], mode: str, C: float) -> List[Dict[str, float]]:
-    """Per client: {'val': accuracy, 'test': accuracy, 'val_pred', 'test_pred',
-    'val_loss': mean cross-entropy, 'test_loss'}."""
+    """`score` of a logistic regression per client ('local') or of one for all the
+    clients ('pooled')."""
     from sklearn.linear_model import LogisticRegression
 
     def model():
@@ -231,6 +318,12 @@ def fit_and_score(feats: List[Dict[str, tuple]], mode: str, C: float) -> List[Di
                 clfs.append(("const", int(y[0])))
             else:
                 clfs.append(model().fit(X, y))
+    return score(feats, clfs)
+
+
+def score(feats: List[Dict[str, tuple]], clfs: list) -> List[Dict[str, float]]:
+    """Per client and its model: {'val': accuracy, 'test': accuracy, 'val_pred',
+    'test_pred', 'val_loss': mean cross-entropy, 'test_loss'}."""
     out = []
     for f, clf in zip(feats, clfs):
         row = {}
@@ -402,7 +495,7 @@ def main(argv=None) -> Dict[str, Any]:
             feats = align_rotations(feats)
         reduced = [c.client_id for c in clients if c.reduced] or list(range(len(clients)))
         tried = {}
-        fit_mode = "pooled" if args.mode == "xsubj" else args.mode
+        fit_mode = "pooled" if args.mode in ("xsubj", "fed") else args.mode
         X_src = np.concatenate([f["train"][0] for f in feats]) if held else None
         y_src = np.concatenate([f["train"][1] for f in feats]) if held else None
         for C in C_grid:
@@ -426,7 +519,18 @@ def main(argv=None) -> Dict[str, Any]:
         rule = "no validation trial: fixed"
         print(f"[tslr] warning: the reduced clients have no validation trial; C={best:g} "
               "is fixed instead of chosen")
-    final = _metrics(feats, tried[best][1])
+    scores, fed = tried[best][1], None
+    if args.mode == "fed":              # C of the pooled model, then federated averaging
+        model = fedavg_logreg(feats, best, args.fed_local_steps, args.fed_max_rounds)
+        pooled, scores = scores, score(feats, [model] * len(feats))
+        same = np.concatenate([a["test_pred"] == b["test_pred"]
+                               for a, b in zip(scores, pooled)])
+        fed = {"local_steps": args.fed_local_steps, "rounds": model.rounds,
+               "converged": bool(model.converged), "gradient": model.gradient,
+               "pooled_test_acc": _metrics(feats, pooled)["avg_test_acc"],
+               "pooled_test_loss": _metrics(feats, pooled)["global_test_loss"],
+               "same_test_predictions": float(same.mean())}
+    final = _metrics(feats, scores)
     target_metrics = None
     if args.mode == "xsubj":
         from rfl.experiments.cross_subject import tslr_targets
@@ -455,7 +559,7 @@ def main(argv=None) -> Dict[str, Any]:
         "personalized_metrics": None,
         "round_history": {},
         "target_metrics": target_metrics,
-        "tslr": {"mode": args.mode, "centre": args.centre, "align": args.align,
+        "tslr": {"mode": args.mode, "centre": args.centre, "align": args.align, "fed": fed,
                  "C": best, "C_rule": rule,
                  "val_acc_by_C": {f"{c:g}": tried[c][0] for c in C_grid},
                  "val_loss_by_C": {f"{c:g}": val_loss[c] for c in C_grid}},

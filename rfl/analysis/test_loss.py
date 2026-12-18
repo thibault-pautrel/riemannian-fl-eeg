@@ -29,8 +29,9 @@ from rfl.analysis.results import _arm_of, find_result_files
 
 
 def read_runs(roots: Iterable[str]) -> pd.DataFrame:
-    """One row per federated-format run: arm, M (or None), seed, dataset, and per
-    client its subject, test accuracy and test loss (None without per-client losses)."""
+    """One row per federated-format run: arm, M (or None), seed, dataset, per client
+    its subject, test accuracy and test loss (None without per-client losses), and
+    `converged` (federated TS+LR: the rounds met the tolerance, else None)."""
     rows = []
     for path in find_result_files(roots):
         if os.path.basename(path) != "fl_results.json":
@@ -49,7 +50,8 @@ def read_runs(roots: Iterable[str]) -> pd.DataFrame:
                      "M": int(m.group(2)) if m else None, "seed": cfg.get("seed"),
                      "dataset": cfg.get("dataset"), "subjects": subjects, "acc": acc,
                      "loss": final.get("per_client_test_loss"),
-                     "global_loss": final.get("global_test_loss")})
+                     "global_loss": final.get("global_test_loss"),
+                     "converged": ((res.get("tslr") or {}).get("fed") or {}).get("converged")})
     return pd.DataFrame(rows)
 
 
