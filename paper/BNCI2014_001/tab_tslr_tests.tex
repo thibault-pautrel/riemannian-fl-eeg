@@ -2,35 +2,40 @@
 \toprule
 $N$ & Arm & vs & $\Delta$ (pp) & 95\,\% CI & win & $p_\mathrm{Holm}$ & $\Delta$ loss \\
 \midrule
-5 & Shared & Shared, common reference & +3.9 & $\pm$2.8 & 0.89 & \textbf{0.047} & -0.046 \\
-5 & Shared, aligned & Shared & -3.8 & $\pm$1.8 & 0.11 & \textbf{0.039} & +0.030 \\
-5 & Shared$^\ast$ & Shared & +0.2 & $\pm$0.3 & 0.67 & 0.492 & -0.002 \\
+5 & Shared & Shared, common reference & +3.9 & $\pm$2.8 & 0.89 & 0.059 & -0.046 \\
+5 & Shared, federated & Shared & +0.1 & $\pm$0.1 & 0.44 & 0.500 & -0.000 \\
+5 & Shared, aligned & Shared & -3.8 & $\pm$1.8 & 0.11 & \textbf{0.047} & +0.030 \\
+5 & Shared$^\ast$ & Shared & +0.2 & $\pm$0.3 & 0.67 & 0.500 & -0.002 \\
 5 & Local$^\ast$ & Local & +0.0 & $\pm$0.2 & 0.44 & 0.719 & -0.001 \\
 5 & Local & Shared & -0.4 & $\pm$2.7 & 0.22 & 0.719 & +0.007 \\
-5 & Local & Shared, aligned & +3.3 & $\pm$1.2 & 1.00 & \textbf{0.023} & -0.022 \\
-10 & Shared & Shared, common reference & +3.6 & $\pm$2.0 & 0.89 & \textbf{0.039} & -0.052 \\
+5 & Local & Shared, aligned & +3.3 & $\pm$1.2 & 1.00 & \textbf{0.027} & -0.022 \\
+10 & Shared & Shared, common reference & +3.6 & $\pm$2.0 & 0.89 & \textbf{0.047} & -0.052 \\
+10 & Shared, federated & Shared & +0.1 & $\pm$0.2 & 0.67 & 1.000 & -0.001 \\
 10 & Shared, aligned & Shared & -0.9 & $\pm$3.9 & 0.44 & 1.000 & +0.021 \\
 10 & Shared$^\ast$ & Shared & -0.1 & $\pm$0.4 & 0.56 & 1.000 & -0.000 \\
 10 & Local$^\ast$ & Local & +0.1 & $\pm$0.2 & 0.56 & 1.000 & +0.001 \\
-10 & Local & Shared & +3.8 & $\pm$4.6 & 0.67 & 0.391 & -0.067 \\
-10 & Local & Shared, aligned & +4.7 & $\pm$1.1 & 1.00 & \textbf{0.023} & -0.089 \\
-20 & Shared & Shared, common reference & +3.0 & $\pm$2.3 & 0.78 & 0.137 & -0.059 \\
+10 & Local & Shared & +3.8 & $\pm$4.6 & 0.67 & 0.488 & -0.067 \\
+10 & Local & Shared, aligned & +4.7 & $\pm$1.1 & 1.00 & \textbf{0.027} & -0.089 \\
+20 & Shared & Shared, common reference & +3.0 & $\pm$2.3 & 0.78 & 0.164 & -0.059 \\
+20 & Shared, federated & Shared & +0.0 & $\pm$0.1 & 0.22 & 1.000 & +0.000 \\
 20 & Shared, aligned & Shared & +0.1 & $\pm$4.4 & 0.33 & 1.000 & -0.015 \\
 20 & Shared$^\ast$ & Shared & +0.0 & $\pm$0.4 & 0.67 & 1.000 & +0.001 \\
 20 & Local$^\ast$ & Local & +0.0 & $\pm$0.1 & 0.44 & 1.000 & -0.000 \\
-20 & Local & Shared & +5.5 & $\pm$5.2 & 0.78 & 0.137 & -0.118 \\
-20 & Local & Shared, aligned & +5.3 & $\pm$1.5 & 1.00 & \textbf{0.023} & -0.103 \\
-40 & Shared & Shared, common reference & +3.5 & $\pm$2.1 & 0.89 & 0.078 & -0.062 \\
+20 & Local & Shared & +5.5 & $\pm$5.2 & 0.78 & 0.164 & -0.118 \\
+20 & Local & Shared, aligned & +5.3 & $\pm$1.5 & 1.00 & \textbf{0.027} & -0.103 \\
+40 & Shared & Shared, common reference & +3.5 & $\pm$2.1 & 0.89 & 0.098 & -0.062 \\
+40 & Shared, federated & Shared & +0.0 & $\pm$0.1 & 0.56 & 1.000 & +0.000 \\
 40 & Shared, aligned & Shared & +2.3 & $\pm$4.1 & 0.56 & 1.000 & -0.068 \\
 40 & Shared$^\ast$ & Shared & +0.0 & $\pm$0.5 & 0.44 & 1.000 & -0.000 \\
 40 & Local$^\ast$ & Local & -0.1 & $\pm$0.1 & 0.33 & 1.000 & -0.000 \\
-40 & Local & Shared & +8.4 & $\pm$4.9 & 1.00 & \textbf{0.023} & -0.190 \\
-40 & Local & Shared, aligned & +6.2 & $\pm$2.0 & 1.00 & \textbf{0.023} & -0.121 \\
-all & Shared & Shared, common reference & +4.5 & $\pm$1.9 & 0.89 & \textbf{0.031} & -0.067 \\
-all & Shared, aligned & Shared & +4.6 & $\pm$3.9 & 0.89 & 0.082 & -0.121 \\
+40 & Local & Shared & +8.4 & $\pm$4.9 & 1.00 & \textbf{0.027} & -0.190 \\
+40 & Local & Shared, aligned & +6.2 & $\pm$2.0 & 1.00 & \textbf{0.027} & -0.121 \\
+all & Shared & Shared, common reference & +4.5 & $\pm$1.9 & 0.89 & \textbf{0.039} & -0.067 \\
+all & Shared, federated & Shared & +0.1 & $\pm$0.1 & 0.67 & 0.750 & -0.000 \\
+all & Shared, aligned & Shared & +4.6 & $\pm$3.9 & 0.89 & 0.109 & -0.121 \\
 all & Shared$^\ast$ & Shared & +0.0 & $\pm$0.3 & 0.56 & 1.000 & +0.000 \\
 all & Local$^\ast$ & Local & -0.0 & $\pm$0.1 & 0.22 & 1.000 & -0.000 \\
-all & Local & Shared & +10.6 & $\pm$5.1 & 1.00 & \textbf{0.023} & -0.260 \\
-all & Local & Shared, aligned & +6.0 & $\pm$3.7 & 1.00 & \textbf{0.023} & -0.139 \\
+all & Local & Shared & +10.6 & $\pm$5.1 & 1.00 & \textbf{0.027} & -0.260 \\
+all & Local & Shared, aligned & +6.0 & $\pm$3.7 & 1.00 & \textbf{0.027} & -0.139 \\
 \bottomrule
 \end{tabular}

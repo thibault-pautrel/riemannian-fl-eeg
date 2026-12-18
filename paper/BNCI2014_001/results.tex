@@ -45,7 +45,7 @@
 \clearpage
 \section{TS+LR: reference point and rotations}
 \begin{table}[htbp]\centering
-\caption{TS+LR, reference point and rotations: test accuracy (\%) averaged over the subjects and, in brackets, test cross-entropy, means over the seeds, against the trials per class $N$. Local: a logistic regression per subject. Shared: one for all the subjects. The tangent space of a subject is taken at the mean covariance of its training trials, of all its trials with the labels unused ($\ast$), or at one point for all the subjects (common reference). Aligned: the tangent vectors of each subject are rotated towards a common frame.}
+\caption{TS+LR, reference point and rotations: test accuracy (\%) averaged over the subjects and, in brackets, test cross-entropy, means over the seeds, against the trials per class $N$. Local: a logistic regression per subject. Shared: one for all the subjects. The tangent space of a subject is taken at the mean covariance of its training trials, of all its trials with the labels unused ($\ast$), or at one point for all the subjects (common reference). Federated: the shared regression is trained by federated averaging, no trial leaving its subject. Aligned: the tangent vectors of each subject are rotated towards a common frame.}
 \resizebox{\ifdim\width>\linewidth\linewidth\else\width\fi}{!}{\input{tab_tslr}}
 \end{table}
 \begin{table}[htbp]\centering
